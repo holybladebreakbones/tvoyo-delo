@@ -76,7 +76,6 @@ type Store = {
   register: (input: RegisterInput) => Promise<string | null>;
   leave: () => void;
   postJob: (title: string, details: string, scheduledAt: number) => void;
-  saveCalendar: (jobId: string) => void;
   seeJob: (jobId: string) => void;
   swipe: (jobId: string, dir: "left" | "right") => void;
   closeJob: (jobId: string, status: "done" | "failed") => void;
@@ -273,15 +272,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return null;
       },
       leave: () => setDb((prev) => ({ ...prev, sessionId: null })),
-      saveCalendar: (jobId) => {
-        if (!me) return;
-        setDb((prev) => ({
-          ...prev,
-          jobs: prev.jobs.map((item) =>
-            item.id === jobId && item.clientId === me.id ? { ...item, inCalendar: true } : item,
-          ),
-        }));
-      },
       seeJob: (jobId) => {
         if (!me) return;
         setDb((prev) => {

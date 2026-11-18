@@ -28,10 +28,10 @@ textarea {
   font: inherit;
 }
 
-@keyframes time-in {
+@keyframes when-in {
   from {
     opacity: 0;
-    transform: translateY(12px) scale(0.98);
+    transform: translateY(16px);
   }
   to {
     opacity: 1;
@@ -39,10 +39,10 @@ textarea {
   }
 }
 
-@keyframes digit-up {
+@keyframes when-swap {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translateY(6px);
   }
   to {
     opacity: 1;
@@ -50,25 +50,30 @@ textarea {
   }
 }
 
-@keyframes digit-down {
-  from {
-    opacity: 0;
-    transform: translateY(-8px);
+.when-pop {
+  animation: when-in 220ms ease-out;
+}
+
+.when-swap {
+  animation: when-swap 180ms ease-out;
+}
+
+.when-choice {
+  transition:
+    transform 160ms ease,
+    background-color 160ms ease,
+    color 160ms ease;
+}
+
+.when-choice:active {
+  transform: scale(0.97);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .when-pop,
+  .when-swap,
+  .when-choice {
+    animation: none;
+    transition: none;
   }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-.time-pop {
-  animation: time-in 180ms ease-out;
-}
-
-.digit-up {
-  animation: digit-up 160ms ease-out;
-}
-
-.digit-down {
-  animation: digit-down 160ms ease-out;
 }

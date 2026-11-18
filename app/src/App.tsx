@@ -191,7 +191,7 @@ function Settings() {
 }
 
 function Jobs({ onOpenProfile }: { onOpenProfile: (id: string) => void }) {
-  const { activeJob, userById, myJobs, closeJob, saveCalendar } = useStore();
+  const { activeJob, userById, myJobs, closeJob } = useStore();
 
   return (
     <section className="pt-16">
@@ -209,18 +209,6 @@ function Jobs({ onOpenProfile }: { onOpenProfile: (id: string) => void }) {
                 </div>
                 {job.details ? <p className="mt-2 text-sm text-card/70">{job.details}</p> : null}
                 <p className="mt-2 text-sm text-card/50">Посмотрели {job.views?.length ?? 0}</p>
-                {job.scheduledAt ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      downloadIcs(job.title, job.details, job.scheduledAt!);
-                      saveCalendar(job.id);
-                    }}
-                    className="mt-3 w-full rounded-2xl bg-white/10 px-4 py-3 text-sm font-bold"
-                  >
-                    {job.inCalendar ? "В календаре" : "В календарь"}
-                  </button>
-                ) : null}
                 {worker ? (
                   <button type="button" onClick={() => onOpenProfile(worker.id)} className="mt-1 text-sm font-bold text-moss">
                     {worker.name}
@@ -245,7 +233,7 @@ function Jobs({ onOpenProfile }: { onOpenProfile: (id: string) => void }) {
 }
 
 function PostSheet({ onClose }: { onClose: () => void }) {
-  const { postJob, myJobs } = useStore();
+  const { postJob } = useStore();
   const [title, setTitle] = useState("");
   const [details, setDetails] = useState("");
   const [when, setWhen] = useState<number | null>(null);
@@ -284,9 +272,9 @@ function PostSheet({ onClose }: { onClose: () => void }) {
         <button
           type="button"
           onClick={() => setDateOpen(true)}
-          className="w-full rounded-2xl bg-white/5 px-4 py-4 text-left text-lg"
+          className="w-full rounded-2xl bg-white/5 px-4 py-4 text-left text-lg transition-transform active:scale-[0.99]"
         >
-          {when ? formatWhen(when) : "Число и дата"}
+          {when ? formatWhen(when) : "Когда"}
         </button>
         <button
           type="submit"
@@ -297,8 +285,7 @@ function PostSheet({ onClose }: { onClose: () => void }) {
         </button>
       </form>
       {dateOpen ? (
-        <DateDialog
-          marked={myJobs.flatMap((job) => (job.scheduledAt ? [job.scheduledAt] : []))}
+        <WhenDialog
           onClose={() => setDateOpen(false)}
           onPick={(value) => {
             setWhen(value);
@@ -328,275 +315,82 @@ function formatWhen(ts: number) {
   return `${date.toLocaleDateString("ru", { day: "numeric", month: "long" })}, ${time}`;
 }
 
-function downloadIcs(title: string, details: string, start: number) {
-  const end = start + 60 * 60 * 1000;
-  const stamp = (value: number) => {
-    const date = new Date(value);
-    const part = (n: number) => String(n).padStart(2, "0");
-    return `${date.getFullYear()}${part(date.getMonth() + 1)}${part(date.getDate())}T${part(date.getHours())}${part(date.getMinutes())}00`;
-  };
-  const body = [
-    "BEGIN:VCALENDAR",
-    "VERSION:2.0",
-    "PRODID:-//Delo//RU",
-    "BEGIN:VEVENT",
-    `DTSTART:${stamp(start)}`,
-    `DTEND:${stamp(end)}`,
-    `SUMMARY:${title}`,
-    `DESCRIPTION:${details.replace(/\n/g, " ")}`,
-    "END:VEVENT",
-    "END:VCALENDAR",
-  ].join("\r\n");
-  const url = URL.createObjectURL(new Blob([body], { type: "text/calendar" }));
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = "delo.ics";
-  link.click();
-  URL.revokeObjectURL(url);
-}
+const dayParts = [
+  { id: "morning", label: "Утро", hint: "утром", hour: 9 },
+  { id: "day", label: "День", hint: "днём", hour: 14 },
+  { id: "evening", label: "Вечер", hint: "вечером", hour: 18 },
+  { id: "night", label: "Ночь", hint: "ночью", hour: 21 },
+] as const;
 
-function DateDialog({
-  marked,
+function WhenDialog({
   onClose,
   onPick,
 }: {
-  marked: number[];
   onClose: () => void;
   onPick: (value: number) => void;
 }) {
-  const [kind, setKind] = useState<"today" | "tomorrow" | "other" | null>(null);
-  const [day, setDay] = useState<Date | null>(null);
-  const [hour, setHour] = useState<number | null>(null);
-  const [minute, setMinute] = useState<number | null>(null);
-  const [timeOpen, setTimeOpen] = useState(false);
-  const [cursor, setCursor] = useState(() => startOfDay(new Date()));
-
-  const chosen =
-    kind === "today" ? startOfDay(new Date()) : kind === "tomorrow" ? addDays(startOfDay(new Date()), 1) : day;
-  const showTime = kind === "today" || kind === "tomorrow" || day !== null;
-  const timeLabel =
-    hour !== null && minute !== null
-      ? `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`
-      : null;
-
-  const first = new Date(cursor.getFullYear(), cursor.getMonth(), 1);
-  const offset = (first.getDay() + 6) % 7;
-  const count = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0).getDate();
-  const cells = [...Array(offset).fill(null), ...Array.from({ length: count }, (_, i) => i + 1)];
+  const [day, setDay] = useState<"today" | "tomorrow">("today");
+  const [part, setPart] = useState<(typeof dayParts)[number]["id"]>("evening");
+  const chosen = dayParts.find((item) => item.id === part) ?? dayParts[2];
+  const phrase = `${day === "today" ? "Сегодня" : "Завтра"} ${chosen.hint}`;
 
   const confirm = () => {
-    if (!chosen || hour === null || minute === null) return;
-    const next = new Date(chosen);
-    next.setHours(hour, minute, 0, 0);
+    const next = day === "today" ? startOfDay(new Date()) : addDays(startOfDay(new Date()), 1);
+    next.setHours(chosen.hour, 0, 0, 0);
     onPick(next.getTime());
   };
 
   return (
-    <div className="fixed inset-0 z-30 mx-auto flex w-full max-w-[430px] items-center justify-center bg-black/60 p-4">
-      <div className="max-h-[85dvh] w-full overflow-y-auto rounded-3xl bg-ink p-4">
+    <div className="fixed inset-0 z-30 mx-auto flex w-full max-w-[430px] items-end bg-black/60 p-4">
+      <div className="when-pop w-full rounded-3xl bg-ink p-4">
         <div className="flex items-center justify-between">
-          <p className="font-display text-xl">Число и дата</p>
+          <p className="font-display text-xl">Когда</p>
           <button type="button" onClick={onClose} className="rounded-2xl bg-white/10 px-3 py-2 text-sm font-bold">
             Закрыть
           </button>
         </div>
-        <div className="mt-4 grid grid-cols-3 gap-2">
+        <div className="mt-4 grid grid-cols-2 gap-2">
           {(
             [
               ["today", "Сегодня"],
               ["tomorrow", "Завтра"],
-              ["other", "Другое число"],
             ] as const
           ).map(([id, label]) => (
             <button
               key={id}
               type="button"
-              onClick={() => {
-                setKind(id);
-                setDay(null);
-                setHour(null);
-                setMinute(null);
-              }}
-              className={`rounded-2xl px-2 py-3 text-sm font-extrabold ${kind === id ? "bg-moss text-ink" : "bg-white/10"}`}
+              onClick={() => setDay(id)}
+              className={`when-choice rounded-2xl px-3 py-3 font-extrabold ${day === id ? "bg-moss text-ink" : "bg-white/10"}`}
             >
               {label}
             </button>
           ))}
         </div>
-        {kind === "other" ? (
-          <div className="mt-4">
-            <div className="flex items-center justify-between">
-              <button type="button" onClick={() => setCursor(addMonths(cursor, -1))} className="rounded-xl bg-white/10 px-3 py-2" aria-label="Предыдущий месяц">
-                ←
-              </button>
-              <p className="font-bold">{cursor.toLocaleDateString("ru", { month: "long", year: "numeric" })}</p>
-              <button type="button" onClick={() => setCursor(addMonths(cursor, 1))} className="rounded-xl bg-white/10 px-3 py-2" aria-label="Следующий месяц">
-                →
-              </button>
-            </div>
-            <div className="mt-3 grid grid-cols-7 gap-1 text-center text-sm">
-              {cells.map((value, index) => {
-                if (!value) return <span key={`e${index}`} />;
-                const date = new Date(cursor.getFullYear(), cursor.getMonth(), value);
-                const past = date < startOfDay(new Date());
-                const selected = day ? sameDay(date, day) : false;
-                const busy = marked.some((ts) => sameDay(new Date(ts), date));
-                return (
-                  <button
-                    key={value}
-                    type="button"
-                    disabled={past}
-                    onClick={() => setDay(date)}
-                    className={`rounded-xl py-2 ${selected ? "bg-moss font-extrabold text-ink" : "bg-white/5"} disabled:opacity-30`}
-                  >
-                    {value}
-                    {busy ? <span className="mt-1 block h-1 w-1 justify-self-center rounded-full bg-[#c45c4a]" /> : null}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        ) : null}
-        {showTime ? (
-          <button
-            type="button"
-            onClick={() => setTimeOpen(true)}
-            className="mt-4 w-full rounded-2xl bg-white/5 px-4 py-4 text-left text-lg"
-          >
-            {timeLabel ?? "Время"}
-          </button>
-        ) : null}
+        <div className="mt-3 grid grid-cols-2 gap-2">
+          {dayParts.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setPart(item.id)}
+              className={`when-choice rounded-2xl px-3 py-4 text-lg font-extrabold ${
+                part === item.id ? "bg-card text-ink" : "bg-white/5"
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+        <p key={phrase} className="when-swap mt-4 text-center text-card/70">
+          {phrase}
+        </p>
         <button
           type="button"
-          disabled={!chosen || !timeLabel}
           onClick={confirm}
-          className="mt-4 w-full rounded-full bg-moss py-4 font-extrabold text-ink disabled:opacity-40"
+          className="mt-4 w-full rounded-full bg-moss py-4 font-extrabold text-ink transition-transform active:scale-[0.98]"
         >
           Готово
         </button>
       </div>
-      {timeOpen ? (
-        <TimeDialog
-          hour={hour}
-          minute={minute}
-          onClose={() => setTimeOpen(false)}
-          onPick={(nextHour, nextMinute) => {
-            setHour(nextHour);
-            setMinute(nextMinute);
-            setTimeOpen(false);
-          }}
-        />
-      ) : null}
-    </div>
-  );
-}
-
-function nearestFive(minute: number) {
-  return Math.floor(minute / 5) * 5;
-}
-
-function TimeDialog({
-  hour,
-  minute,
-  onClose,
-  onPick,
-}: {
-  hour: number | null;
-  minute: number | null;
-  onClose: () => void;
-  onPick: (hour: number, minute: number) => void;
-}) {
-  const now = new Date();
-  const [pickedHour, setPickedHour] = useState(hour ?? now.getHours());
-  const [pickedMinute, setPickedMinute] = useState(minute ?? nearestFive(now.getMinutes()));
-  const [hourDir, setHourDir] = useState(1);
-  const [minuteDir, setMinuteDir] = useState(1);
-
-  const shiftHour = (step: number) => {
-    setHourDir(step);
-    setPickedHour((value) => (value + step + 24) % 24);
-  };
-
-  const shiftMinute = (step: number) => {
-    setMinuteDir(step > 0 ? 1 : -1);
-    setPickedMinute((value) => (value + step + 60) % 60);
-  };
-
-  return (
-    <div className="fixed inset-0 z-40 mx-auto flex w-full max-w-[430px] items-center justify-center bg-black/60 p-4">
-      <div className="time-pop w-full rounded-3xl bg-ink p-4">
-        <div className="flex items-center justify-between">
-          <p className="font-display text-xl">Время</p>
-          <button type="button" onClick={onClose} className="rounded-2xl bg-white/10 px-3 py-2 text-sm font-bold">
-            Закрыть
-          </button>
-        </div>
-        <div className="mt-6 flex items-center justify-center gap-8">
-          <TimeStep
-            label="Часы"
-            value={pickedHour}
-            direction={hourDir}
-            onUp={() => shiftHour(1)}
-            onDown={() => shiftHour(-1)}
-          />
-          <span className="pb-6 font-display text-4xl text-card/30">:</span>
-          <TimeStep
-            label="Минуты"
-            value={pickedMinute}
-            direction={minuteDir}
-            onUp={() => shiftMinute(5)}
-            onDown={() => shiftMinute(-5)}
-          />
-        </div>
-        <button
-          type="button"
-          onClick={() => onPick(pickedHour, pickedMinute)}
-          className="mt-6 w-full rounded-full bg-moss py-4 font-extrabold text-ink transition-transform active:scale-[0.98]"
-        >
-          Готово
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function TimeStep({
-  label,
-  value,
-  direction,
-  onUp,
-  onDown,
-}: {
-  label: string;
-  value: number;
-  direction: number;
-  onUp: () => void;
-  onDown: () => void;
-}) {
-  return (
-    <div className="flex flex-col items-center gap-2">
-      <button
-        type="button"
-        onClick={onUp}
-        aria-label={`${label} вперёд`}
-        className="grid h-11 w-16 place-items-center rounded-2xl bg-white/10 text-xl transition-transform active:scale-95"
-      >
-        ↑
-      </button>
-      <p
-        key={value}
-        className={`font-display text-5xl leading-none ${direction > 0 ? "digit-up" : "digit-down"}`}
-      >
-        {String(value).padStart(2, "0")}
-      </p>
-      <button
-        type="button"
-        onClick={onDown}
-        aria-label={`${label} назад`}
-        className="grid h-11 w-16 place-items-center rounded-2xl bg-white/10 text-xl transition-transform active:scale-95"
-      >
-        ↓
-      </button>
     </div>
   );
 }
@@ -605,10 +399,6 @@ function addDays(date: Date, days: number) {
   const next = new Date(date);
   next.setDate(next.getDate() + days);
   return next;
-}
-
-function addMonths(date: Date, months: number) {
-  return new Date(date.getFullYear(), date.getMonth() + months, 1);
 }
 
 function ActiveJob({ job }: { job: Job }) {

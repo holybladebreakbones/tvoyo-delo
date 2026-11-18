@@ -21,7 +21,6 @@ export type Job = {
   takenAt?: number;
   views?: string[];
   scheduledAt?: number;
-  inCalendar?: boolean;
 };
 
 export type Swipe = {
