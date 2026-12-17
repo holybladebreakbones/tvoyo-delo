@@ -1,23 +1,74 @@
-import { useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { formatPhone, nationalDigits } from "./auth";
-import type { Job, User } from "./types";
+import { canFinish, crewOf, GROUP, seenByAll, spotsOf, unreadFor } from "./apply";
+import type { Job, PayUnit, User } from "./types";
 import { useStore } from "./store";
 
 type Screen = "jobs" | "profile" | "settings";
+type Theme = "dark" | "light";
+
+const ThemeCtx = createContext<{ theme: Theme; setTheme: (theme: Theme) => void }>({
+  theme: "dark",
+  setTheme: () => {},
+});
+
+function useTheme() {
+  return useContext(ThemeCtx);
+}
+
+function useLeave(done: () => void, ms: number) {
+  const [leaving, setLeaving] = useState(false);
+  const doneRef = useRef(done);
+  doneRef.current = done;
+  const close = () => {
+    if (leaving) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      doneRef.current();
+      return;
+    }
+    setLeaving(true);
+  };
+  useEffect(() => {
+    if (!leaving) return;
+    const id = window.setTimeout(() => doneRef.current(), ms);
+    return () => window.clearTimeout(id);
+  }, [leaving, ms]);
+  return { leaving, close };
+}
 
 export default function App() {
   const { me } = useStore();
+  const [theme, setTheme] = useState<Theme>(() =>
+    localStorage.getItem("delo-theme") === "light" ? "light" : "dark",
+  );
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem("delo-theme", theme);
+    document
+      .querySelector('meta[name="theme-color"]')
+      ?.setAttribute("content", theme === "light" ? "#f7f4ec" : "#10140f");
+  }, [theme]);
   const [screen, setScreen] = useState<Screen>("jobs");
   const [profileId, setProfileId] = useState<string | null>(null);
   const [swipeOpen, setSwipeOpen] = useState(false);
   const [postOpen, setPostOpen] = useState(false);
+  const [toast, setToast] = useState<"Опубликовано!" | null>(null);
 
   useEffect(() => {
     setScreen("jobs");
     setProfileId(null);
     setSwipeOpen(false);
     setPostOpen(false);
+    setToast(null);
   }, [me?.id]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const id = window.setTimeout(() => setToast(null), 1400);
+    return () => window.clearTimeout(id);
+  }, [toast]);
 
   const openProfile = (id: string) => {
     setProfileId(id);
@@ -27,13 +78,16 @@ export default function App() {
   };
 
   return (
+    <ThemeCtx.Provider value={{ theme, setTheme }}>
     <div className="mx-auto flex min-h-dvh w-full max-w-[430px] flex-col bg-ink text-card">
-      <div className="flex-1 px-4 pt-[max(16px,env(safe-area-inset-top))] pb-48">
+      <div className={`flex min-h-0 flex-1 flex-col px-4 pt-[max(16px,env(safe-area-inset-top))] ${me ? (screen === "jobs" ? "pb-96" : "pb-28") : "justify-end pb-[max(24px,env(safe-area-inset-bottom))]"}`}>
+        <div key={!me ? "auth" : screen === "profile" ? profileId : screen} className="soft-in">
         {!me ? (
           <Auth />
         ) : screen === "profile" && profileId ? (
           <ProfileView
             userId={profileId}
+            onOpenProfile={openProfile}
             onBack={() => {
               setScreen("jobs");
               setProfileId(null);
@@ -44,6 +98,7 @@ export default function App() {
         ) : (
           <Jobs onOpenProfile={openProfile} />
         )}
+        </div>
       </div>
       {me ? (
         <TopBar
@@ -52,7 +107,11 @@ export default function App() {
             setScreen("jobs");
             setProfileId(null);
           }}
-          onProfile={() => openProfile(me.id)}
+          onProfile={() => {
+            setSwipeOpen(false);
+            setPostOpen(false);
+            openProfile(me.id);
+          }}
           onSettings={() => {
             setScreen("settings");
             setProfileId(null);
@@ -62,28 +121,48 @@ export default function App() {
         />
       ) : null}
       {me && !swipeOpen && !postOpen ? (
-        <div className="fixed inset-x-0 bottom-[max(12px,env(safe-area-inset-bottom))] z-10 mx-auto flex w-full max-w-[430px] flex-col items-center gap-4">
-          <button
-            type="button"
-            onClick={() => setSwipeOpen(true)}
-            className="min-w-64 rounded-full bg-moss px-14 py-6 font-display text-4xl font-extrabold leading-none tracking-tight text-ink"
-          >
-            Сделаю!
-          </button>
-          <button
-            type="button"
-            onClick={() => setPostOpen(true)}
-            className="min-w-48 rounded-full bg-[#f6c6a0] px-10 py-3.5 font-display text-lg font-extrabold leading-none tracking-tight text-ink"
-          >
-            Даю дело
-          </button>
+        <div className="pointer-events-none fixed inset-x-0 bottom-[max(12px,env(safe-area-inset-bottom))] z-10 mx-auto flex w-full max-w-[430px] flex-col items-center gap-4 px-4">
+          <TestAccounts />
+          {screen === "jobs" ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setSwipeOpen(true)}
+                className="pointer-events-auto min-w-64 rounded-full bg-moss px-14 py-6 font-display text-4xl font-extrabold leading-none tracking-tight text-ink transition-transform duration-150 active:scale-[0.98]"
+              >
+                Сделаю!
+              </button>
+              <button
+                type="button"
+                onClick={() => setPostOpen(true)}
+                className="pointer-events-auto min-w-48 rounded-full bg-[#f6c6a0] px-10 py-3.5 font-display text-lg font-extrabold leading-none tracking-tight text-ink transition-transform duration-150 active:scale-[0.98]"
+              >
+                Даю дело
+              </button>
+            </>
+          ) : null}
         </div>
       ) : null}
-      {postOpen && me ? <PostSheet onClose={() => setPostOpen(false)} /> : null}
+      {postOpen && me ? (
+        <PostSheet
+          onClose={() => setPostOpen(false)}
+          onPosted={() => setToast("Опубликовано!")}
+        />
+      ) : null}
+      {toast ? (
+        <div className="pointer-events-none fixed inset-0 z-40 grid place-items-center px-6">
+          <p
+            className="pop-card rounded-3xl bg-moss px-8 py-5 font-display text-2xl font-extrabold text-ink shadow-lg"
+          >
+            {toast}
+          </p>
+        </div>
+      ) : null}
       {swipeOpen && me ? (
         <SwipeSheet onClose={() => setSwipeOpen(false)} onOpenProfile={openProfile} />
       ) : null}
     </div>
+    </ThemeCtx.Provider>
   );
 }
 
@@ -107,7 +186,7 @@ function TopBar({
     <button
       type="button"
       onClick={onClick}
-      className={`relative flex-1 rounded-2xl px-2 py-2 text-sm font-extrabold ${
+      className={`relative flex-1 rounded-2xl px-2 py-2 text-sm font-extrabold transition-colors duration-150 ${
         screen === id ? "bg-card text-ink" : "bg-white/5"
       }`}
     >
@@ -129,26 +208,87 @@ function TopBar({
   );
 }
 
+const TEST_KEY = "delo-test-logins";
+const TEST_NAMES = ["Марк", "Соня", "Илья", "Нина", "Глеб", "Ася", "Тимур", "Кира", "Лев", "Майя"];
+const TEST_PASSWORD = "test1234";
+
+function readTestLogins() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(TEST_KEY) ?? "[]") as string[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function TestAccounts() {
+  const { db, me, login, register } = useStore();
+  const [logins, setLogins] = useState(readTestLogins);
+  const [busy, setBusy] = useState(false);
+
+  const accounts = db.users.filter((user) => logins.includes(user.login) || logins.includes(user.phone));
+
+  const create = async () => {
+    setBusy(true);
+    const name = TEST_NAMES[Math.floor(Math.random() * TEST_NAMES.length)];
+    const phone = `79${String(Math.floor(Math.random() * 1e9)).padStart(9, "0")}`;
+    const error = await register({ name, phone, password: TEST_PASSWORD });
+    setBusy(false);
+    if (error) return;
+    const next = [...readTestLogins().filter((item) => item !== phone), phone];
+    localStorage.setItem(TEST_KEY, JSON.stringify(next));
+    setLogins(next);
+  };
+
+  return (
+    <div className="pointer-events-none mt-4 w-full rounded-2xl bg-white/5 p-2">
+      <div className="flex items-center gap-2">
+        <p className="px-1 text-xs text-card/50">тест</p>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void create()}
+          className="pointer-events-auto rounded-xl bg-[#f6c6a0] px-3 py-2 text-sm font-extrabold text-ink disabled:opacity-50"
+        >
+          Новый аккаунт
+        </button>
+      </div>
+      {accounts.length ? (
+        <div className="mt-2 flex gap-2 overflow-x-auto">
+          {accounts.map((user) => (
+            <button
+              key={user.id}
+              type="button"
+              onClick={() => void login(user.phone, TEST_PASSWORD)}
+              className={`pointer-events-auto shrink-0 rounded-xl px-3 py-2 text-sm font-bold ${
+                me?.id === user.id ? "bg-moss text-ink" : "bg-white/10"
+              }`}
+            >
+              {user.name}
+            </button>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function Auth() {
   const { login, register } = useStore();
   const [mode, setMode] = useState<"in" | "up">("in");
-  const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
   const [name, setName] = useState("");
-  const [loginName, setLoginName] = useState("");
   const [phone, setPhone] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   const submit = async () => {
     const message =
-      mode === "in"
-        ? await login(identifier, password)
-        : await register({ name, login: loginName, phone, password });
+      mode === "in" ? await login(phone, password) : await register({ name, phone, password });
     setError(message);
   };
 
   return (
-    <main className="flex min-h-[calc(100dvh-32px)] flex-col justify-end pb-8">
+    <main className="flex flex-col">
       <p className="font-display text-sm tracking-wide text-moss">дело рядом</p>
       <h1 className="mt-3 font-display text-5xl leading-[0.95]">
         Кто-то
@@ -156,18 +296,11 @@ function Auth() {
         уже рядом
       </h1>
       <div className="mt-6 grid grid-cols-2 gap-2">
-        <RoleButton active={mode === "in"} onClick={() => setMode("in")} title="Войти" text="Логин или телефон" />
+        <RoleButton active={mode === "in"} onClick={() => setMode("in")} title="Войти" text="Телефон и пароль" />
         <RoleButton active={mode === "up"} onClick={() => setMode("up")} title="Регистрация" text="Новый аккаунт" />
       </div>
-      {mode === "up" ? (
-        <>
-          <Field label="Имя" value={name} onChange={setName} />
-          <Field label="Логин" value={loginName} onChange={setLoginName} />
-          <PhoneField value={phone} onChange={setPhone} />
-        </>
-      ) : (
-        <Field label="Логин или телефон" value={identifier} onChange={setIdentifier} />
-      )}
+      {mode === "up" ? <Field label="Имя" value={name} onChange={setName} /> : null}
+      <PhoneField value={phone} onChange={setPhone} />
       <Field label="Пароль" value={password} onChange={setPassword} secret />
       {error ? <p className="mt-3 text-sm text-[#c45c4a]">{error}</p> : null}
       <button
@@ -177,73 +310,557 @@ function Auth() {
       >
         {mode === "in" ? "Войти" : "Создать аккаунт"}
       </button>
-      <p className="mt-3 text-sm text-card/40">Демо: lena · lena123</p>
+      <p className="mt-3 text-sm text-card/40">Демо: +7 (900) 000-00-01 · lena123</p>
+      <TestAccounts />
     </main>
   );
 }
 
 function Settings() {
+  const { leave } = useStore();
+  const { theme, setTheme } = useTheme();
+  const choice = (id: Theme, label: string) => (
+    <button
+      type="button"
+      onClick={() => setTheme(id)}
+      className={`rounded-2xl px-3 py-4 font-extrabold ${theme === id ? "bg-moss text-ink" : "bg-white/5"}`}
+    >
+      {label}
+    </button>
+  );
+
   return (
     <section className="pt-16">
       <Header kicker="аккаунт" title="Настройки" />
+      <p className="mt-8 text-sm text-card/60">Тема</p>
+      <div className="mt-2 grid grid-cols-2 gap-2">
+        {choice("dark", "Тёмная")}
+        {choice("light", "Белая")}
+      </div>
+      <button type="button" onClick={leave} className="mt-8 w-full rounded-2xl bg-white/5 py-4 font-bold">
+        Выйти
+      </button>
     </section>
   );
 }
 
+function RedCount({ count }: { count: number }) {
+  if (!count) return null;
+  return (
+    <span className="grid h-6 min-w-6 place-items-center rounded-full bg-[#c45c4a] px-1.5 text-xs font-bold text-white">
+      {count > 99 ? "99" : count}
+    </span>
+  );
+}
+
+function isRefusal(text: string) {
+  return /выбрали другого|набор закрыт|снял вас|отменил|отказано/.test(text);
+}
+
 function Jobs({ onOpenProfile }: { onOpenProfile: (id: string) => void }) {
-  const { activeJob, userById, myJobs, closeJob } = useStore();
+  const { db, me, activeJobs, myJobs, dismissNotice } = useStore();
+  const [mine, setMine] = useState(false);
+  const asks =
+    me == null
+      ? []
+      : db.jobs.filter(
+          (job) =>
+            job.status === "open" &&
+            !crewOf(job).includes(me.id) &&
+            db.swipes.some((swipe) => swipe.jobId === job.id && swipe.userId === me.id && swipe.dir === "right"),
+        );
+  const readIds = new Set(db.reads.filter((mark) => mark.userId === me?.id).map((mark) => mark.noticeId));
+  const refused = me
+    ? db.notices.filter((item) => item.audience === "user" && item.userId === me.id && isRefusal(item.text) && !readIds.has(item.id))
+    : [];
+  const refusedByJob = [...refused.reduce((map, notice) => {
+    const group = map.get(notice.jobId) ?? [];
+    group.push(notice);
+    map.set(notice.jobId, group);
+    return map;
+  }, new Map<string, typeof refused>()).values()];
 
   return (
     <section className="pt-16">
-      <Header kicker="дела" title="Твои дела" />
-      {activeJob ? <ActiveJob job={activeJob} /> : null}
-      {myJobs.length ? (
-        <ul className="mt-6 space-y-2">
-          {myJobs.map((job) => {
-            const worker = job.workerId ? userById(job.workerId) : undefined;
-            return (
-              <li key={job.id} className="rounded-3xl bg-white/5 p-4">
-                <div className="flex items-start justify-between gap-3">
-                  <p className="font-extrabold">{job.title}</p>
-                  <p className="text-sm text-card/50">{job.scheduledAt ? formatWhen(job.scheduledAt) : ""}</p>
-                </div>
-                {job.details ? <p className="mt-2 text-sm text-card/70">{job.details}</p> : null}
-                <p className="mt-2 text-sm text-card/50">Посмотрели {job.views?.length ?? 0}</p>
-                {worker ? (
-                  <button type="button" onClick={() => onOpenProfile(worker.id)} className="mt-1 text-sm font-bold text-moss">
-                    {worker.name}
-                  </button>
-                ) : null}
-                {job.status === "taken" ? (
-                  <button
-                    type="button"
-                    onClick={() => closeJob(job.id, "failed")}
-                    className="mt-3 w-full rounded-2xl bg-white/10 px-4 py-3 text-sm font-bold"
-                  >
-                    Не выполнено
-                  </button>
-                ) : null}
-              </li>
-            );
-          })}
+      <Header kicker="рядом" title="Дело" />
+      {refusedByJob.map((group) => {
+        const job = db.jobs.find((item) => item.id === group[0].jobId);
+        return (
+          <div key={group[0].jobId} className="field-line mt-3 flex items-center gap-3 rounded-2xl bg-white/10 px-4 py-3">
+            <p className="min-w-0 flex-1 font-bold">В деле «{job?.title ?? "…"}» отказано</p>
+            <button
+              type="button"
+              onClick={() => group.forEach((notice) => dismissNotice(notice.id))}
+              className="field-line shrink-0 rounded-xl bg-card px-4 py-2 text-sm font-extrabold text-ink"
+            >
+              Окей
+            </button>
+          </div>
+        );
+      })}
+      {myJobs.some((job) => job.status === "open" || job.status === "taken") ? (
+        <button
+          type="button"
+          onClick={() => setMine(true)}
+          className="mt-4 w-full rounded-full bg-white/10 py-4 font-extrabold"
+        >
+          Ваши дела
+        </button>
+      ) : null}
+      {activeJobs.map((job) => (
+        <ActiveJob key={job.id} job={job} />
+      ))}
+      {asks.length ? (
+        <ul className="mt-4 space-y-2">
+          {asks.map((job) => (
+            <li key={job.id} className="rounded-3xl bg-white/5 p-4">
+              <p className="font-extrabold">{job.title}</p>
+              <p className="mt-1 text-sm text-moss">Запрос отправлен · ждёт выбора</p>
+            </li>
+          ))}
         </ul>
+      ) : null}
+      {!activeJobs.length && !asks.length ? <Empty text="Возьми дело или отдай своё." /> : null}
+      {me
+        ? db.jobs
+            .flatMap((job) => {
+              const crew = crewOf(job);
+              if (!crew.length || (job.status !== "done" && job.status !== "failed")) return [];
+              const targets = job.clientId === me.id ? crew : crew.includes(me.id) ? [job.clientId] : [];
+              return targets
+                .filter((targetId) => !db.reviews.some((review) => review.jobId === job.id && review.authorId === me.id && review.targetId === targetId))
+                .map((targetId) => (
+                  <div key={`${job.id}-${targetId}`} className="mt-4 rounded-3xl bg-white/5 p-4">
+                    <p className="font-extrabold">{job.title}</p>
+                    <p className="mt-1 text-sm text-card/50">{job.status === "done" ? "Сделано" : "Не выполнено"}</p>
+                    <LeaveReview job={job} targetId={targetId} />
+                  </div>
+                ));
+            })
+        : null}
+      {mine ? (
+        <JobsSheet onOpenProfile={onOpenProfile} onClose={() => setMine(false)} />
       ) : null}
     </section>
   );
 }
 
-function PostSheet({ onClose }: { onClose: () => void }) {
-  const { postJob } = useStore();
-  const [title, setTitle] = useState("");
-  const [details, setDetails] = useState("");
-  const [when, setWhen] = useState<number | null>(null);
-  const [dateOpen, setDateOpen] = useState(false);
+function JobsSheet({ onOpenProfile, onClose }: { onOpenProfile: (id: string) => void; onClose: () => void }) {
+  const { leaving, close } = useLeave(onClose, 200);
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    const id = window.setTimeout(() => setReady(true), 300);
+    return () => window.clearTimeout(id);
+  }, []);
+
+  return createPortal(
+    <div className={`pop-sheet fixed inset-0 z-50 mx-auto flex w-full max-w-[430px] flex-col bg-ink px-4 pt-[max(16px,env(safe-area-inset-top))] ${leaving || !ready ? "pointer-events-none" : ""} ${leaving ? "pop-out" : ""}`}>
+      <div className="flex items-center justify-between">
+        <h2 className="font-display text-2xl">Ваши дела</h2>
+        <button type="button" onClick={close} className="rounded-2xl bg-white/10 px-4 py-2 font-bold">
+          Закрыть
+        </button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto pb-8">
+        <MyJobs onOpenProfile={onOpenProfile} titled={false} onlyActive />
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function MyJobs({
+  onOpenProfile,
+  titled = true,
+  onlyActive = false,
+}: {
+  onOpenProfile: (id: string) => void;
+  titled?: boolean;
+  onlyActive?: boolean;
+}) {
+  const { db, me, userById, myJobs, closeJob, cancelJob, confirmDone, startJob } = useStore();
+  const jobs = onlyActive ? myJobs.filter((job) => job.status === "open" || job.status === "taken") : myJobs;
+  const [chatJob, setChatJob] = useState<Job | null>(null);
+  const [ask, setAsk] = useState<{ jobId: string; kind: "cancel" | "done" | "fail" | "start" } | null>(null);
+  const [early, setEarly] = useState(false);
+  const finish = (job: Job, kind: "done" | "fail") => {
+    if (!canFinish(job)) {
+      setEarly(true);
+      return;
+    }
+    setAsk({ jobId: job.id, kind });
+  };
+  const askText = {
+    cancel: "Отменить дело?",
+    done: "Подтвердить выполнение?",
+    fail: "Отметить как\nневыполненное?",
+    start: "Начать сейчас?",
+  };
 
   return (
-    <div className="fixed inset-0 z-20 mx-auto flex w-full max-w-[430px] flex-col bg-ink">
+    <div className="mt-8">
+      {titled ? <h2 className="font-display text-2xl">Твои дела</h2> : null}
+      {jobs.length ? (
+        <ul className="mt-3 space-y-2">
+          {jobs.map((job) => {
+            const crew = crewOf(job);
+            const spots = spotsOf(job);
+            return (
+              <li key={job.id} className="rounded-3xl bg-white/5 p-4">
+                <div className="flex items-start justify-between gap-3">
+                  <p className="font-extrabold">{job.title}</p>
+                  <p className="text-sm font-bold text-moss">{crew.length}/{spots}</p>
+                </div>
+                <p className="mt-1 text-sm text-card/50">{job.scheduledAt ? formatWhen(job.scheduledAt) : ""}</p>
+                {job.details ? <p className="mt-2 text-sm text-card/70">{job.details}</p> : null}
+                {formatPay(job) ? <p className="mt-2 text-sm font-bold text-moss">{formatPay(job)}</p> : null}
+                <p className="mt-2 text-sm text-card/50">Посмотрели {job.views?.length ?? 0}</p>
+                {crew.length ? (
+                  <p className="mt-2 text-sm">
+                    <span className="text-card/60">будет работать: </span>
+                    {crew.map((id, index) => {
+                      const person = userById(id);
+                      return (
+                        <span key={id}>
+                          {index ? ", " : ""}
+                          <button type="button" onClick={() => person && onOpenProfile(person.id)} className="bg-transparent font-bold text-moss">
+                            «{person?.name ?? "…"}»
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </p>
+                ) : null}
+                {job.status === "open" || job.status === "taken" ? <Applicants job={job} onOpenProfile={onOpenProfile} /> : null}
+                {job.status === "open" && crew.length > 0 && crew.length < spots ? (
+                  <button
+                    type="button"
+                    onClick={() => setAsk({ jobId: job.id, kind: "start" })}
+                    className="mt-3 w-full rounded-2xl bg-card px-4 py-3 text-sm font-extrabold text-ink"
+                  >
+                    Начать с {crew.length}/{spots}
+                  </button>
+                ) : null}
+                {crew.length && (job.status === "open" || job.status === "taken") ? (
+                  <button
+                    type="button"
+                    onClick={() => setChatJob(job)}
+                    className="mt-3 flex w-full items-center justify-center gap-2 rounded-2xl bg-moss px-4 py-3 text-sm font-extrabold text-ink"
+                  >
+                    Общий чат
+                    <RedCount count={me ? unreadFor(db.messages, me.id, job, GROUP) : 0} />
+                  </button>
+                ) : null}
+                {job.status === "open" || job.status === "taken" ? (
+                  <button
+                    type="button"
+                    onClick={() => setAsk({ jobId: job.id, kind: "cancel" })}
+                    className="mt-3 w-full rounded-2xl bg-white/10 px-4 py-3 text-sm font-bold"
+                  >
+                    Отменить дело
+                  </button>
+                ) : null}
+                {job.status === "taken" && job.workerId && !job.doneOk ? (
+                  <button
+                    type="button"
+                    onClick={() => finish(job, "done")}
+                    className="mt-3 w-full rounded-2xl bg-card px-4 py-3 text-sm font-extrabold text-ink"
+                  >
+                    Подтвердить выполнение
+                  </button>
+                ) : null}
+                {job.status === "taken" && job.workerId ? (
+                  <button
+                    type="button"
+                    onClick={() => finish(job, "fail")}
+                    className="mt-3 w-full rounded-2xl bg-white/10 px-4 py-3 text-sm font-bold"
+                  >
+                    Не выполнено
+                  </button>
+                ) : null}
+                {job.status === "cancelled" ? <p className="mt-3 text-sm text-card/50">Отменено</p> : null}
+                {job.status === "done" || job.status === "failed" ? (
+                  <p className="mt-3 text-sm text-card/50">{job.status === "done" ? "Сделано" : "Не выполнено"}</p>
+                ) : null}
+                {(job.status === "done" || job.status === "failed") && crew.length
+                  ? crew.map((id) => <LeaveReview key={id} job={job} targetId={id} />)
+                  : null}
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        <p className="mt-3 text-card/60">{onlyActive ? "Активных дел нет." : "Пока ничего не отдавал."}</p>
+      )}
+      {chatJob && crewOf(chatJob).length ? (
+        <ChatSheet
+          job={chatJob}
+          withId={chatJob.workerIds?.length ? GROUP : crewOf(chatJob)[0]}
+          onClose={() => setChatJob(null)}
+        />
+      ) : null}
+      {early
+        ? createPortal(
+            <div className="pop-back fixed inset-0 z-50 grid place-items-center bg-black/60 px-6">
+              <div className="pop-card w-full max-w-[340px] rounded-3xl bg-ink p-5">
+                <p className="font-display text-2xl leading-tight">Раньше часа нельзя</p>
+                <button type="button" onClick={() => setEarly(false)} className="mt-5 w-full rounded-2xl bg-moss py-3 font-extrabold text-ink">
+                  Окей
+                </button>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+      {ask
+        ? createPortal(
+            <div className="pop-back fixed inset-0 z-50 grid place-items-center bg-black/60 px-6">
+          <div className="pop-card w-full max-w-[340px] rounded-3xl bg-ink p-5">
+            <p className="whitespace-pre-line font-display text-2xl leading-tight">{askText[ask.kind]}</p>
+            <div className="mt-5 grid grid-cols-2 gap-2">
+              <button type="button" onClick={() => setAsk(null)} className="rounded-2xl bg-white/10 py-3 font-bold">
+                Нет
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (ask.kind === "cancel") cancelJob(ask.jobId);
+                  else if (ask.kind === "done") confirmDone(ask.jobId);
+                  else if (ask.kind === "start") startJob(ask.jobId);
+                  else closeJob(ask.jobId, "failed");
+                  setAsk(null);
+                }}
+                className="rounded-2xl bg-moss py-3 font-extrabold text-ink"
+              >
+                Да
+              </button>
+            </div>
+          </div>
+        </div>,
+            document.body,
+          )
+        : null}
+    </div>
+  );
+}
+
+function LeaveReview({ job, targetId }: { job: Job; targetId: string }) {
+  const { db, me, addReview } = useStore();
+  const [open, setOpen] = useState(false);
+  const { leaving, close } = useLeave(() => setOpen(false), 200);
+  const [score, setScore] = useState(5);
+  const [text, setText] = useState("");
+  const already = !!me && db.reviews.some((review) => review.jobId === job.id && review.authorId === me.id && review.targetId === targetId);
+  if (!me || already) return null;
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => setOpen(true)}
+        className="mt-3 w-full rounded-2xl bg-card py-3 font-extrabold text-ink"
+      >
+        Оставить отзыв
+      </button>
+      {open ? (
+        <form
+          className={`pop-sheet fixed inset-0 z-40 mx-auto flex w-full max-w-[430px] flex-col bg-ink px-4 pt-[max(16px,env(safe-area-inset-top))] ${leaving ? "pop-out" : ""}`}
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!text.trim()) return;
+            addReview(job.id, targetId, score, text);
+            setText("");
+            setOpen(false);
+          }}
+        >
+          <div className="flex items-center justify-between">
+            <p className="font-display text-2xl">Отзыв</p>
+            <button type="button" onClick={close} className="rounded-2xl bg-white/10 px-4 py-2 font-bold">
+              Закрыть
+            </button>
+          </div>
+          <p className="mt-6 font-extrabold">{job.title}</p>
+          <div className="mt-4 flex gap-2">
+            {[1, 2, 3, 4, 5].map((value) => (
+              <button
+                key={value}
+                type="button"
+                onClick={() => setScore(value)}
+                className={`h-12 flex-1 rounded-xl font-extrabold ${score === value ? "bg-moss text-ink" : "bg-white/10"}`}
+              >
+                {value}
+              </button>
+            ))}
+          </div>
+          <textarea
+            value={text}
+            onChange={(event) => setText(event.target.value)}
+            placeholder="Как прошло"
+            rows={4}
+            className="mt-3 w-full rounded-2xl bg-white/5 px-4 py-3 outline-none"
+          />
+          <button
+            type="submit"
+            disabled={!text.trim()}
+            className="mt-4 rounded-2xl bg-moss py-4 font-extrabold text-ink disabled:opacity-40"
+          >
+            Оставить отзыв
+          </button>
+        </form>
+      ) : null}
+    </>
+  );
+}
+
+function PickConfirm({
+  title,
+  text,
+  onNo,
+  onYes,
+}: {
+  title: string;
+  text: string;
+  onNo: () => void;
+  onYes: () => void;
+}) {
+  const { leaving, close } = useLeave(onNo, 180);
+  const hold = (event: { preventDefault: () => void; stopPropagation: () => void }, action: () => void) => {
+    event.preventDefault();
+    event.stopPropagation();
+    window.setTimeout(action, 0);
+  };
+  return createPortal(
+    <div
+      className={`pop-back fixed inset-0 z-50 grid place-items-center bg-black/60 px-6 ${leaving ? "pop-out" : ""}`}
+      onClick={(event) => event.stopPropagation()}
+    >
+      <div className={`pop-card w-full max-w-[340px] rounded-3xl bg-ink p-5 ${leaving ? "pop-out" : ""}`}>
+        <p className="font-display text-2xl leading-tight">{title}</p>
+        <p className="mt-2 whitespace-pre-line text-sm text-card/70">{text}</p>
+        <div className="mt-5 grid grid-cols-2 gap-2">
+          <button type="button" onClick={(event) => hold(event, close)} className="rounded-2xl bg-white/10 py-3 font-bold">
+            Нет
+          </button>
+          <button type="button" onClick={(event) => hold(event, onYes)} className="rounded-2xl bg-moss py-3 font-extrabold text-ink">
+            Да
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function Applicants({ job, onOpenProfile }: { job: Job; onOpenProfile: (id: string) => void }) {
+  const { db, me, userById, ratingOf, doneCount, pickWorker, dropWorker } = useStore();
+  const [chatWith, setChatWith] = useState<string | null>(null);
+  const [pick, setPick] = useState<User | null>(null);
+  const [drop, setDrop] = useState<User | null>(null);
+  const quiet = useRef(0);
+  const arm = () => {
+    quiet.current = Date.now() + 700;
+  };
+  const crew = crewOf(job);
+  const spots = spotsOf(job);
+  const full = crew.length >= spots;
+  const people = db.swipes
+    .filter((swipe) => swipe.jobId === job.id && swipe.dir === "right")
+    .map((swipe) => userById(swipe.userId))
+    .filter((user): user is User => !!user)
+    .sort((a, b) => (ratingOf(b.id) ?? -1) - (ratingOf(a.id) ?? -1) || doneCount(b.id) - doneCount(a.id));
+  if (!people.length) return <p className="mt-3 text-sm text-card/50">Запросов пока нет</p>;
+
+  return (
+    <div className="mt-3">
+      <p className="text-sm font-bold">Запросы · {people.length}</p>
+      <ul className="mt-2 space-y-2">
+        {people.map((user) => {
+          const rating = ratingOf(user.id);
+          const chosen = crew.includes(user.id);
+          return (
+            <li key={user.id} className="rounded-2xl bg-black/10 p-3">
+              <div className="flex items-start gap-3">
+                <button
+                  type="button"
+                  aria-pressed={chosen}
+                  disabled={!chosen && full}
+                  onClick={() => {
+                    if (Date.now() < quiet.current) return;
+                    if (chosen) setDrop(user);
+                    else setPick(user);
+                  }}
+                  className={`mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg border text-sm font-extrabold ${chosen ? "border-moss bg-moss text-ink" : "border-card/40 bg-white/10"} disabled:opacity-100`}
+                >
+                  {chosen ? "✓" : ""}
+                </button>
+                <div className="min-w-0 flex-1">
+                  <button type="button" onClick={() => onOpenProfile(user.id)} className="bg-transparent font-bold text-moss">
+                    {user.name}
+                  </button>
+                  <p className="mt-1 text-sm text-card/60">
+                    {rating ? `рейтинг ${rating.toFixed(1)}` : "нет рейтинга"} · сделано {doneCount(user.id)}
+                  </p>
+                </div>
+              </div>
+              {chosen ? null : (
+                <button type="button" onClick={() => setChatWith(user.id)} className="mt-2 flex w-full items-center justify-center gap-2 rounded-xl bg-white/10 py-2 text-sm font-bold">
+                  Написать
+                  <RedCount count={me ? unreadFor(db.messages, me.id, job, user.id) : 0} />
+                </button>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      {chatWith ? <ChatSheet job={job} withId={chatWith} onClose={() => setChatWith(null)} /> : null}
+      {pick ? (
+        <PickConfirm
+          title={crew.length + 1 >= spots ? "Подтвердить набор?" : `Выбрать ${pick.name}?`}
+          text={
+            crew.length + 1 >= spots
+              ? `Набрано ${crew.length + 1}/${spots}\nбудет работать: ${[...crew.map((id) => userById(id)?.name), pick.name].filter((name): name is string => !!name).map((name) => `«${name}»`).join(", ")}`
+              : `Станет ${crew.length + 1}/${spots}`
+          }
+          onNo={() => setPick(null)}
+          onYes={() => {
+            arm();
+            pickWorker(job.id, pick.id);
+            setPick(null);
+          }}
+        />
+      ) : null}
+      {drop ? (
+        <PickConfirm
+          title={`Убрать ${drop.name}?`}
+          text={`Станет ${Math.max(0, crew.length - 1)}/${spots}`}
+          onNo={() => setDrop(null)}
+          onYes={() => {
+            arm();
+            dropWorker(job.id, drop.id);
+            setDrop(null);
+          }}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function PostSheet({ onClose, onPosted }: { onClose: () => void; onPosted: () => void }) {
+  const { postJob, myJobs } = useStore();
+  const [title, setTitle] = useState("");
+  const [pay, setPay] = useState("");
+  const [unit, setUnit] = useState<PayUnit | null>(null);
+  const [details, setDetails] = useState("");
+  const [when, setWhen] = useState<number | null>(null);
+  const [spots, setSpots] = useState(1);
+  const [dateOpen, setDateOpen] = useState(false);
+  const { leaving, close } = useLeave(onClose, 200);
+
+  return (
+    <div className={`pop-sheet fixed inset-0 z-20 mx-auto flex w-full max-w-[430px] flex-col bg-ink ${leaving ? "pop-out" : ""}`}>
       <div className="flex items-center justify-between px-4 pt-[max(16px,env(safe-area-inset-top))]">
         <p className="font-display text-2xl">Даю дело</p>
-        <button type="button" onClick={onClose} className="rounded-2xl bg-white/10 px-3 py-2 text-sm font-bold">
+        <button type="button" onClick={close} className="rounded-2xl bg-white/10 px-3 py-2 text-sm font-bold">
           Закрыть
         </button>
       </div>
@@ -251,8 +868,9 @@ function PostSheet({ onClose }: { onClose: () => void }) {
         className="mt-6 space-y-2 px-4"
         onSubmit={(event) => {
           event.preventDefault();
-          if (!title.trim() || !when) return;
-          postJob(title, details, when);
+          if (!title.trim() || !when || !Number(pay) || !unit) return;
+          postJob(title, details, when, Number(pay), unit, spots);
+          onPosted();
           onClose();
         }}
       >
@@ -260,32 +878,75 @@ function PostSheet({ onClose }: { onClose: () => void }) {
           value={title}
           onChange={(event) => setTitle(event.target.value)}
           placeholder="Что сделать"
-          className="w-full rounded-2xl bg-white/5 px-4 py-4 text-lg outline-none"
+          className="field-line w-full rounded-2xl bg-white/5 px-4 py-4 text-lg outline-none"
         />
+        <div className="field-line rounded-2xl bg-white/5 p-3">
+          <p className="text-sm font-bold">Оплата</p>
+          <input
+            inputMode="numeric"
+            value={formatMoney(pay)}
+            onChange={(event) => setPay(event.target.value.replace(/\D/g, ""))}
+            placeholder="Сумма"
+            className="field-line mt-2 w-full rounded-xl bg-white/10 px-4 py-3 outline-none"
+          />
+          <div className="mt-2 grid grid-cols-2 gap-2">
+            {(
+              [
+                ["hour", "В час"],
+                ["job", "За сделанное"],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setUnit(id)}
+                className={`field-line rounded-xl py-3 text-sm font-extrabold ${unit === id ? "bg-moss text-ink" : "bg-white/10"}`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
         <textarea
           value={details}
           onChange={(event) => setDetails(event.target.value)}
           placeholder="Где и что учесть"
           rows={3}
-          className="w-full rounded-2xl bg-white/5 px-4 py-4 outline-none"
+          className="field-line w-full rounded-2xl bg-white/5 px-4 py-4 outline-none"
         />
         <button
           type="button"
           onClick={() => setDateOpen(true)}
-          className="w-full rounded-2xl bg-white/5 px-4 py-4 text-left text-lg transition-transform active:scale-[0.99]"
+          className="field-line w-full rounded-2xl bg-white/5 px-4 py-4 text-left text-lg transition-transform active:scale-[0.99]"
         >
           {when ? formatWhen(when) : "Когда"}
         </button>
+        <div className="field-line rounded-2xl bg-white/5 p-3">
+          <p className="text-sm font-bold">Сколько человек</p>
+          <div className="mt-2 grid grid-cols-5 gap-2">
+            {[1, 2, 3, 4, 5].map((count) => (
+              <button
+                key={count}
+                type="button"
+                onClick={() => setSpots(count)}
+                className={`field-line rounded-xl py-3 text-sm font-extrabold ${spots === count ? "bg-moss text-ink" : "bg-white/10"}`}
+              >
+                {count}
+              </button>
+            ))}
+          </div>
+        </div>
         <button
           type="submit"
-          disabled={!title.trim() || !when}
+          disabled={!title.trim() || !when || !Number(pay) || !unit}
           className="w-full rounded-full bg-[#f6c6a0] py-4 font-extrabold text-ink disabled:opacity-40"
         >
           Опубликовать
         </button>
       </form>
       {dateOpen ? (
-        <WhenDialog
+        <DateDialog
+          marked={myJobs.flatMap((job) => (job.scheduledAt ? [job.scheduledAt] : []))}
           onClose={() => setDateOpen(false)}
           onPick={(value) => {
             setWhen(value);
@@ -305,6 +966,25 @@ function sameDay(a: Date, b: Date) {
   return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
 }
 
+function peopleWord(count: number) {
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  if (mod10 === 1 && mod100 !== 11) return "человек";
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return "человека";
+  return "человек";
+}
+
+function formatMoney(value: number | string) {
+  const digits = String(value).replace(/\D/g, "");
+  if (!digits) return "";
+  return digits.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+function formatPay(job: Job) {
+  if (!job.payAmount || !job.payUnit) return "";
+  return `${formatMoney(job.payAmount)} ₽ ${job.payUnit === "hour" ? "в час" : "за сделанное"}`;
+}
+
 function formatWhen(ts: number) {
   const date = new Date(ts);
   const time = date.toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" });
@@ -315,82 +995,252 @@ function formatWhen(ts: number) {
   return `${date.toLocaleDateString("ru", { day: "numeric", month: "long" })}, ${time}`;
 }
 
-const dayParts = [
-  { id: "morning", label: "Утро", hint: "утром", hour: 9 },
-  { id: "day", label: "День", hint: "днём", hour: 14 },
-  { id: "evening", label: "Вечер", hint: "вечером", hour: 18 },
-  { id: "night", label: "Ночь", hint: "ночью", hour: 21 },
-] as const;
-
-function WhenDialog({
+function DateDialog({
+  marked,
   onClose,
   onPick,
 }: {
+  marked: number[];
   onClose: () => void;
   onPick: (value: number) => void;
 }) {
-  const [day, setDay] = useState<"today" | "tomorrow">("today");
-  const [part, setPart] = useState<(typeof dayParts)[number]["id"]>("evening");
-  const chosen = dayParts.find((item) => item.id === part) ?? dayParts[2];
-  const phrase = `${day === "today" ? "Сегодня" : "Завтра"} ${chosen.hint}`;
+  const [kind, setKind] = useState<"today" | "tomorrow" | "other" | null>(null);
+  const [day, setDay] = useState<Date | null>(null);
+  const [hour, setHour] = useState<number | null>(null);
+  const [minute, setMinute] = useState<number | null>(null);
+  const [timeOpen, setTimeOpen] = useState(false);
+  const [cursor, setCursor] = useState(() => startOfDay(new Date()));
+
+  const chosen =
+    kind === "today" ? startOfDay(new Date()) : kind === "tomorrow" ? addDays(startOfDay(new Date()), 1) : day;
+  const showTime = kind === "today" || kind === "tomorrow" || day !== null;
+  const timeLabel =
+    hour !== null && minute !== null
+      ? `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`
+      : null;
+
+  const first = new Date(cursor.getFullYear(), cursor.getMonth(), 1);
+  const offset = (first.getDay() + 6) % 7;
+  const count = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0).getDate();
+  const cells = [...Array(offset).fill(null), ...Array.from({ length: count }, (_, i) => i + 1)];
+  const { leaving, close } = useLeave(onClose, 180);
 
   const confirm = () => {
-    const next = day === "today" ? startOfDay(new Date()) : addDays(startOfDay(new Date()), 1);
-    next.setHours(chosen.hour, 0, 0, 0);
+    if (!chosen || hour === null || minute === null) return;
+    const next = new Date(chosen);
+    next.setHours(hour, minute, 0, 0);
     onPick(next.getTime());
   };
 
-  return (
-    <div className="fixed inset-0 z-30 mx-auto flex w-full max-w-[430px] items-end bg-black/60 p-4">
-      <div className="when-pop w-full rounded-3xl bg-ink p-4">
+  return createPortal(
+    <div className={`pop-back fixed inset-0 z-50 grid place-items-center bg-black/60 px-6 ${leaving ? "pop-out" : ""}`}>
+      <div className={`pop-card max-h-[85dvh] w-full max-w-[340px] overflow-y-auto rounded-3xl bg-ink p-5 ${leaving ? "pop-out" : ""}`}>
         <div className="flex items-center justify-between">
-          <p className="font-display text-xl">Когда</p>
-          <button type="button" onClick={onClose} className="rounded-2xl bg-white/10 px-3 py-2 text-sm font-bold">
+          <p className="font-display text-xl">Число и дата</p>
+          <button type="button" onClick={close} className="rounded-2xl bg-white/10 px-3 py-2 text-sm font-bold">
             Закрыть
           </button>
         </div>
-        <div className="mt-4 grid grid-cols-2 gap-2">
+        <div className="mt-4 grid grid-cols-3 gap-2">
           {(
             [
               ["today", "Сегодня"],
               ["tomorrow", "Завтра"],
+              ["other", "Другое число"],
             ] as const
           ).map(([id, label]) => (
             <button
               key={id}
               type="button"
-              onClick={() => setDay(id)}
-              className={`when-choice rounded-2xl px-3 py-3 font-extrabold ${day === id ? "bg-moss text-ink" : "bg-white/10"}`}
+              onClick={() => {
+                setKind(id);
+                setDay(null);
+                setHour(null);
+                setMinute(null);
+              }}
+              className={`field-line rounded-2xl px-2 py-3 text-sm font-extrabold ${kind === id ? "bg-moss text-ink" : "bg-white/10"}`}
             >
               {label}
             </button>
           ))}
         </div>
-        <div className="mt-3 grid grid-cols-2 gap-2">
-          {dayParts.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setPart(item.id)}
-              className={`when-choice rounded-2xl px-3 py-4 text-lg font-extrabold ${
-                part === item.id ? "bg-card text-ink" : "bg-white/5"
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
-        <p key={phrase} className="when-swap mt-4 text-center text-card/70">
-          {phrase}
-        </p>
+        {kind === "other" ? (
+          <div className="mt-4">
+            <div className="flex items-center justify-between">
+              <button type="button" onClick={() => setCursor(addMonths(cursor, -1))} className="rounded-xl bg-white/10 px-3 py-2" aria-label="Предыдущий месяц">
+                ←
+              </button>
+              <p className="font-bold">{cursor.toLocaleDateString("ru", { month: "long", year: "numeric" })}</p>
+              <button type="button" onClick={() => setCursor(addMonths(cursor, 1))} className="rounded-xl bg-white/10 px-3 py-2" aria-label="Следующий месяц">
+                →
+              </button>
+            </div>
+            <div className="mt-3 grid grid-cols-7 gap-1 text-center text-sm">
+              {cells.map((value, index) => {
+                if (!value) return <span key={`e${index}`} />;
+                const date = new Date(cursor.getFullYear(), cursor.getMonth(), value);
+                const past = date < startOfDay(new Date());
+                const selected = day ? sameDay(date, day) : false;
+                const busy = marked.some((ts) => sameDay(new Date(ts), date));
+                return (
+                  <button
+                    key={value}
+                    type="button"
+                    disabled={past}
+                    onClick={() => setDay(date)}
+                    className={`field-line rounded-xl py-2 ${selected ? "bg-moss font-extrabold text-ink" : "bg-white/5"} disabled:opacity-30`}
+                  >
+                    {value}
+                    {busy ? <span className="mt-1 block h-1 w-1 justify-self-center rounded-full bg-[#c45c4a]" /> : null}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
+        {showTime ? (
+          <button
+            type="button"
+            onClick={() => setTimeOpen(true)}
+            className="field-line mt-4 w-full rounded-2xl bg-white/5 px-4 py-4 text-left text-lg"
+          >
+            {timeLabel ?? "Время"}
+          </button>
+        ) : null}
         <button
           type="button"
+          disabled={!chosen || !timeLabel}
           onClick={confirm}
-          className="mt-4 w-full rounded-full bg-moss py-4 font-extrabold text-ink transition-transform active:scale-[0.98]"
+          className="mt-4 w-full rounded-full bg-moss py-4 font-extrabold text-ink disabled:opacity-40"
         >
           Готово
         </button>
       </div>
+      {timeOpen ? (
+        <TimeDialog
+          hour={hour}
+          minute={minute}
+          onClose={() => setTimeOpen(false)}
+          onPick={(nextHour, nextMinute) => {
+            setHour(nextHour);
+            setMinute(nextMinute);
+            setTimeOpen(false);
+          }}
+        />
+      ) : null}
+    </div>,
+    document.body,
+  );
+}
+
+function nearestFive(minute: number) {
+  return Math.floor(minute / 5) * 5;
+}
+
+function TimeDialog({
+  hour,
+  minute,
+  onClose,
+  onPick,
+}: {
+  hour: number | null;
+  minute: number | null;
+  onClose: () => void;
+  onPick: (hour: number, minute: number) => void;
+}) {
+  const now = new Date();
+  const [pickedHour, setPickedHour] = useState(hour ?? now.getHours());
+  const [pickedMinute, setPickedMinute] = useState(minute ?? nearestFive(now.getMinutes()));
+  const [hourDir, setHourDir] = useState(1);
+  const [minuteDir, setMinuteDir] = useState(1);
+  const { leaving, close } = useLeave(onClose, 180);
+
+  const shiftHour = (step: number) => {
+    setHourDir(step);
+    setPickedHour((value) => (value + step + 24) % 24);
+  };
+
+  const shiftMinute = (step: number) => {
+    setMinuteDir(step > 0 ? 1 : -1);
+    setPickedMinute((value) => (value + step + 60) % 60);
+  };
+
+  return createPortal(
+    <div className={`pop-back fixed inset-0 z-50 grid place-items-center bg-black/60 px-6 ${leaving ? "pop-out" : ""}`}>
+      <div className={`pop-card w-full max-w-[340px] rounded-3xl bg-ink p-5 ${leaving ? "pop-out" : ""}`}>
+        <div className="flex items-center justify-between">
+          <p className="font-display text-xl">Время</p>
+          <button type="button" onClick={close} className="rounded-2xl bg-white/10 px-3 py-2 text-sm font-bold">
+            Закрыть
+          </button>
+        </div>
+        <div className="mt-6 flex items-center justify-center gap-8">
+          <TimeStep
+            label="Часы"
+            value={pickedHour}
+            direction={hourDir}
+            onUp={() => shiftHour(1)}
+            onDown={() => shiftHour(-1)}
+          />
+          <span className="pb-6 font-display text-4xl text-card/30">:</span>
+          <TimeStep
+            label="Минуты"
+            value={pickedMinute}
+            direction={minuteDir}
+            onUp={() => shiftMinute(5)}
+            onDown={() => shiftMinute(-5)}
+          />
+        </div>
+        <button
+          type="button"
+          onClick={() => onPick(pickedHour, pickedMinute)}
+          className="mt-6 w-full rounded-full bg-moss py-4 font-extrabold text-ink transition-transform duration-150 active:scale-[0.98]"
+        >
+          Готово
+        </button>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function TimeStep({
+  label,
+  value,
+  direction,
+  onUp,
+  onDown,
+}: {
+  label: string;
+  value: number;
+  direction: number;
+  onUp: () => void;
+  onDown: () => void;
+}) {
+  return (
+    <div className="flex flex-col items-center gap-2">
+      <button
+        type="button"
+        onClick={onUp}
+        aria-label={`${label} вперёд`}
+        className="field-line grid h-11 w-16 place-items-center rounded-2xl bg-white/10 text-xl transition-transform duration-150 active:scale-[0.97]"
+      >
+        ↑
+      </button>
+      <p
+        key={value}
+        className={`font-display text-5xl leading-none ${direction > 0 ? "digit-up" : "digit-down"}`}
+      >
+        {String(value).padStart(2, "0")}
+      </p>
+      <button
+        type="button"
+        onClick={onDown}
+        aria-label={`${label} назад`}
+        className="field-line grid h-11 w-16 place-items-center rounded-2xl bg-white/10 text-xl transition-transform duration-150 active:scale-[0.97]"
+      >
+        ↓
+      </button>
     </div>
   );
 }
@@ -401,32 +1251,174 @@ function addDays(date: Date, days: number) {
   return next;
 }
 
+function addMonths(date: Date, months: number) {
+  return new Date(date.getFullYear(), date.getMonth() + months, 1);
+}
+
 function ActiveJob({ job }: { job: Job }) {
-  const { closeJob } = useStore();
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    const id = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
-  const left = Math.max(0, (job.takenAt ?? now) + job.minutes * 60_000 - now);
-  const min = Math.floor(left / 60_000);
-  const sec = Math.floor((left % 60_000) / 1000);
+  const { userById, db, me } = useStore();
+  const [chatOpen, setChatOpen] = useState(false);
+  const live = db.jobs.find((item) => item.id === job.id) ?? job;
 
   return (
     <div className="mt-4 rounded-3xl border border-moss/40 bg-moss/10 p-4">
-      <p className="text-sm text-moss">Сейчас в работе</p>
-      <p className="mt-1 text-xl font-extrabold">{job.title}</p>
-      <p className="mt-1 font-display text-3xl">
-        {String(min).padStart(2, "0")}:{String(sec).padStart(2, "0")}
-      </p>
-      <div className="mt-3 flex gap-2">
-        <button type="button" onClick={() => closeJob(job.id, "done")} className="flex-1 rounded-2xl bg-card px-4 py-3 font-extrabold text-ink">
-          Сделано
-        </button>
-        <button type="button" onClick={() => closeJob(job.id, "failed")} className="flex-1 rounded-2xl bg-white/10 px-4 py-3 font-bold">
-          Не выполнено
+      <p className="text-sm font-bold text-moss">Активное</p>
+      <p className="mt-1 text-xl font-extrabold">{live.title}</p>
+      {live.scheduledAt ? <p className="mt-1 text-sm text-card/60">{formatWhen(live.scheduledAt)}</p> : null}
+      {live.details ? <p className="mt-2 text-sm text-card/70">{live.details}</p> : null}
+      {formatPay(live) ? <p className="mt-2 text-sm font-bold text-moss">{formatPay(live)}</p> : null}
+      <button
+        type="button"
+        onClick={() => setChatOpen(true)}
+        className="mt-3 flex w-full items-center justify-center gap-2 rounded-2xl bg-moss px-4 py-3 font-extrabold text-ink"
+      >
+        Общий чат{userById(live.clientId) ? ` · ${userById(live.clientId)?.name}` : ""}
+        <RedCount count={me ? unreadFor(db.messages, me.id, live, GROUP) : 0} />
+      </button>
+      {chatOpen ? (
+        <ChatSheet job={live} withId={live.workerIds?.length ? GROUP : crewOf(live)[0]} onClose={() => setChatOpen(false)} />
+      ) : null}
+    </div>
+  );
+}
+
+function formatClock(at: number) {
+  return new Date(at).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+}
+
+function Checks({ read }: { read: boolean }) {
+  return (
+    <svg viewBox="0 0 18 11" className={`h-3 w-4 ${read ? "text-ink" : "text-ink/60"}`} aria-hidden>
+      <path
+        d="M1 6.2 4.2 9.2 10.2 2"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      {read ? (
+        <path
+          d="M7.2 6.2 10.4 9.2 16.4 2"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      ) : null}
+    </svg>
+  );
+}
+
+function ChatSheet({ job, withId, onClose }: { job: Job; withId: string; onClose: () => void }) {
+  const { db, me, userById, messagesFor, sendMessage, markRead } = useStore();
+  const [text, setText] = useState("");
+  const end = useRef<HTMLDivElement>(null);
+  const live = db.jobs.find((item) => item.id === job.id) ?? job;
+  const messages = messagesFor(live.id, withId);
+  const group = withId === GROUP;
+  const otherId = me?.id === withId ? live.clientId : withId;
+  const other = userById(otherId);
+  const owner = userById(live.clientId);
+  const crewNames = crewOf(live)
+    .map((id) => userById(id)?.name)
+    .filter((name): name is string => !!name)
+    .map((name) => `«${name}»`)
+    .join(", ");
+  const { leaving, close } = useLeave(onClose, 200);
+  const opened = useRef(Date.now());
+  const readRef = useRef(markRead);
+  readRef.current = markRead;
+  const audience = group ? [live.clientId, ...crewOf(live)] : [live.clientId, withId];
+
+  useEffect(() => {
+    end.current?.scrollIntoView({ block: "end" });
+  }, [messages.length]);
+
+  useEffect(() => {
+    readRef.current(live.id, withId);
+  }, [messages.length, live.id, withId]);
+
+  useEffect(() => {
+    const jobId = live.id;
+    const channel = withId;
+    return () => readRef.current(jobId, channel);
+  }, [live.id, withId]);
+
+  return (
+    <div className={`pop-sheet fixed inset-0 z-30 mx-auto flex w-full max-w-[430px] flex-col bg-ink ${leaving ? "pop-out" : ""}`}>
+      <div className="flex items-center justify-between px-4 pt-[max(16px,env(safe-area-inset-top))]">
+        <div>
+          <p className="flex items-center gap-2 font-display text-2xl">
+            {group ? "Общий чат" : (other?.name ?? "Чат")}
+            <RedCount count={me ? unreadFor(db.messages, me.id, live, withId) : 0} />
+          </p>
+          <p className="text-sm text-card/50">
+            {group && owner ? (
+              <>
+                <span className="font-bold text-clay">«{owner.name}» (владелец)</span>
+                {crewNames ? `, ${crewNames}` : ""}
+              </>
+            ) : (
+              live.title
+            )}
+          </p>
+        </div>
+        <button type="button" onClick={close} className="rounded-2xl bg-white/10 px-3 py-2 text-sm font-bold">
+          Закрыть
         </button>
       </div>
+      <div className="mt-4 flex-1 space-y-2 overflow-y-auto px-4 pb-4">
+        {messages.length ? (
+          messages.map((message) => {
+            const mine = message.authorId === me?.id;
+            const author = userById(message.authorId);
+            const isOwner = message.authorId === live.clientId;
+            const fresh = message.createdAt >= opened.current;
+            return (
+              <div
+                key={message.id}
+                className={`max-w-[80%] rounded-2xl px-3 py-2 ${fresh ? "msg-in" : ""} ${mine ? "ml-auto bg-moss text-ink" : "bg-white/10"}`}
+              >
+                {group && (!mine || isOwner) ? (
+                  <p className={`mb-1 text-xs font-bold ${isOwner ? "text-clay" : "text-moss"}`}>
+                    {author?.name}
+                    {isOwner ? " (владелец)" : ""}
+                  </p>
+                ) : null}
+                <p className="whitespace-pre-wrap break-words">{message.text}</p>
+                <p className={`mt-1 flex items-center justify-end gap-1 text-xs leading-none ${mine ? "text-ink/60" : "text-card/45"}`}>
+                  <time dateTime={new Date(message.createdAt).toISOString()}>{formatClock(message.createdAt)}</time>
+                  {mine ? <Checks read={seenByAll(message, audience)} /> : null}
+                </p>
+              </div>
+            );
+          })
+        ) : (
+          <p className="text-card/50">Напишите, как встретиться и что учесть.</p>
+        )}
+        <div ref={end} />
+      </div>
+      <form
+        className="flex gap-2 px-4 pb-[max(16px,env(safe-area-inset-bottom))]"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!text.trim()) return;
+          sendMessage(live.id, text, withId);
+          setText("");
+        }}
+      >
+        <input
+          value={text}
+          onChange={(event) => setText(event.target.value)}
+          placeholder="Сообщение"
+          className="min-w-0 flex-1 rounded-2xl bg-white/5 px-4 py-4 outline-none"
+        />
+        <button type="submit" className="rounded-2xl bg-moss px-4 py-4 font-extrabold text-ink">
+          Ок
+        </button>
+      </form>
     </div>
   );
 }
@@ -439,20 +1431,55 @@ function SwipeSheet({
   onOpenProfile: (id: string) => void;
 }) {
   const { deck, userById, seeJob } = useStore();
-  const topId = deck[0]?.id;
+  const [asked, setAsked] = useState<Job | null>(null);
+  const [skip, setSkip] = useState<string[]>([]);
+  const cards = deck.filter((job) => !skip.includes(job.id));
+  const topId = cards[0]?.id;
+  const { leaving, close } = useLeave(onClose, 200);
   useEffect(() => {
-    if (topId) seeJob(topId);
-  }, [topId, seeJob]);
+    if (topId && !asked) seeJob(topId);
+  }, [topId, seeJob, asked]);
   return (
-    <div className="fixed inset-0 z-20 mx-auto flex w-full max-w-[430px] flex-col bg-ink px-4 pt-[max(16px,env(safe-area-inset-top))]">
+    <div className={`pop-sheet fixed inset-0 z-20 mx-auto flex w-full max-w-[430px] flex-col bg-ink px-4 pt-[max(16px,env(safe-area-inset-top))] ${leaving ? "pop-out" : ""}`}>
       <div className="flex items-center justify-between">
         <h2 className="font-display text-2xl">Делаем</h2>
-        <button type="button" onClick={onClose} className="rounded-2xl bg-white/10 px-4 py-2 font-bold">
+        <button type="button" onClick={close} className="rounded-2xl bg-white/10 px-4 py-2 font-bold">
           Закрыть
         </button>
       </div>
-      {deck[0] ? (
-        <Deck job={deck[0]} next={deck[1]} client={userById(deck[0].clientId)} onOpenProfile={onOpenProfile} />
+      {asked ? (
+        <div className="soft-in mt-8">
+          <p className="text-sm font-bold text-moss">Запрос отправлен</p>
+          <h3 className="mt-2 font-display text-4xl leading-tight">{asked.title}</h3>
+          <p className="mt-3 text-card/70">Отдающий выберет, с кем связаться.</p>
+          <button
+            type="button"
+            onClick={() => setAsked(null)}
+            className="mt-6 w-full rounded-full bg-white/10 py-4 font-bold"
+          >
+            Дальше
+          </button>
+        </div>
+      ) : cards[0] ? (
+        <Deck
+          job={cards[0]}
+          next={cards[1]}
+          client={userById(cards[0].clientId)}
+          onOpenProfile={onOpenProfile}
+          onTaken={setAsked}
+          onSkip={(id) => setSkip((prev) => (prev.includes(id) ? prev : [...prev, id]))}
+        />
+      ) : skip.length ? (
+        <div className="mt-16">
+          <Empty text="Пропущенные дела можно открыть снова." />
+          <button
+            type="button"
+            onClick={() => setSkip([])}
+            className="mt-6 w-full rounded-full bg-moss py-4 font-extrabold text-ink"
+          >
+            Открыть снова
+          </button>
+        </div>
       ) : (
         <Empty text="Свободных дел нет." />
       )}
@@ -460,55 +1487,96 @@ function SwipeSheet({
   );
 }
 
+function payParts(job: Job) {
+  if (!job.payAmount || !job.payUnit) return null;
+  return { amount: `${formatMoney(job.payAmount)} ₽`, unit: job.payUnit === "hour" ? "в час" : "за дело" };
+}
+
+function spotsLine(job: Job) {
+  const filled = crewOf(job).length;
+  const spots = spotsOf(job);
+  if (filled) return `${filled} из ${spots}`;
+  return `${spots} ${peopleWord(spots)}`;
+}
+
 function Deck({
   job,
   next,
   client,
   onOpenProfile,
+  onTaken,
+  onSkip,
 }: {
   job: Job;
   next?: Job;
   client?: User;
   onOpenProfile: (id: string) => void;
+  onTaken: (job: Job) => void;
+  onSkip: (id: string) => void;
 }) {
   const { swipe } = useStore();
-  const [drag, setDrag] = useState(0);
-  const [gone, setGone] = useState<"left" | "right" | null>(null);
+  const cardRef = useRef<HTMLElement>(null);
+  const takeRef = useRef<HTMLParagraphElement>(null);
+  const skipRef = useRef<HTMLParagraphElement>(null);
   const start = useRef(0);
   const dragRef = useRef(0);
 
+  const paint = (dx: number, flying: "left" | "right" | null) => {
+    const card = cardRef.current;
+    if (!card) return;
+    if (flying) {
+      card.style.transition = "transform 160ms ease-out, opacity 160ms ease-out";
+      card.style.transform = `translateX(${flying === "right" ? 72 : -72}%) rotate(${flying === "right" ? 4 : -4}deg)`;
+      card.style.opacity = "0";
+    } else if (dx === 0) {
+      card.style.transition = "transform 140ms ease-out";
+      card.style.transform = "none";
+      card.style.opacity = "1";
+    } else {
+      card.style.transition = "none";
+      card.style.transform = `translateX(${dx}px) rotate(${dx / 40}deg)`;
+      card.style.opacity = "1";
+    }
+    if (takeRef.current) takeRef.current.style.opacity = String(Math.min(1, Math.max(0, dx / 120)));
+    if (skipRef.current) skipRef.current.style.opacity = String(Math.min(1, Math.max(0, -dx / 120)));
+  };
+
   useEffect(() => {
     dragRef.current = 0;
-    setDrag(0);
-    setGone(null);
+    paint(0, null);
   }, [job.id]);
 
   const fly = (dir: "left" | "right") => {
-    setGone(dir);
-    window.setTimeout(() => swipe(job.id, dir), 180);
+    paint(dragRef.current, dir);
+    window.setTimeout(() => {
+      if (dir === "left") onSkip(job.id);
+      else {
+        swipe(job.id, dir);
+        onTaken(job);
+      }
+    }, 160);
   };
 
   const release = () => {
     const dx = dragRef.current;
-    if (dx > 90) fly("right");
-    else if (dx < -90) fly("left");
+    if (dx > 96) fly("right");
+    else if (dx < -96) fly("left");
     else {
       dragRef.current = 0;
-      setDrag(0);
+      paint(0, null);
     }
   };
 
   return (
-    <div className="relative mt-6 h-[520px]">
-      {next ? <article className="absolute inset-x-3 top-3 h-[390px] rounded-[28px] bg-card/70" /> : null}
+    <div className="relative mt-4 h-[500px]">
+      {next ? (
+        <article className="absolute inset-x-5 top-4 h-[360px] rounded-[32px] bg-card/50 p-6 text-ink/35">
+          <h2 className="mt-8 font-display text-3xl leading-tight">{next.title}</h2>
+        </article>
+      ) : null}
       <article
-        className="absolute inset-x-0 top-0 flex h-[420px] touch-none flex-col rounded-[28px] bg-card p-5 text-ink"
-        style={{
-          transform: gone
-            ? `translateX(${gone === "right" ? 140 : -140}%) rotate(${gone === "right" ? 12 : -12}deg)`
-            : `translateX(${drag}px) rotate(${drag / 18}deg)`,
-          transition: gone || drag === 0 ? "transform 180ms ease" : "none",
-        }}
+        ref={cardRef}
+        className="absolute inset-x-0 top-0 h-[390px] touch-none overflow-hidden rounded-[32px] bg-card text-ink shadow-[0_18px_40px_rgb(0_0_0/0.28)]"
         onPointerDown={(event) => {
           if ((event.target as HTMLElement).closest("button")) return;
           start.current = event.clientX;
@@ -518,44 +1586,98 @@ function Deck({
           if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
           const dx = event.clientX - start.current;
           dragRef.current = dx;
-          setDrag(dx);
+          paint(dx, null);
         }}
         onPointerUp={release}
         onPointerCancel={release}
       >
         <p
-          className="text-sm font-extrabold text-[#1f6b3a]"
-          style={{ opacity: Math.min(1, Math.max(0, drag / 90)) }}
+          ref={takeRef}
+          className="pointer-events-none absolute left-5 top-6 z-10 -rotate-6 rounded-xl border-[3px] border-[#1f6b3a] px-3 py-1 font-display text-2xl text-[#1f6b3a] opacity-0"
         >
           Беру
         </p>
-        <button type="button" onClick={() => client && onOpenProfile(client.id)} className="mt-4 text-left text-sm font-bold">
-          {client?.name}
-        </button>
-        <p className="mt-2 text-sm">{job.scheduledAt ? formatWhen(job.scheduledAt) : `${job.minutes} мин`}</p>
-        <h2 className="mt-6 font-display text-4xl leading-[1.05]">{job.title}</h2>
-        <p className="mt-4 text-base leading-snug text-ink/70">{job.details}</p>
         <p
-          className="mt-auto text-right text-sm font-extrabold text-clay"
-          style={{ opacity: Math.min(1, Math.max(0, -drag / 90)) }}
+          ref={skipRef}
+          className="pointer-events-none absolute right-5 top-6 z-10 rotate-6 rounded-xl border-[3px] border-clay px-3 py-1 font-display text-2xl text-clay opacity-0"
         >
           Мимо
         </p>
+        <PosterFace job={job} client={client} onOpenProfile={onOpenProfile} />
       </article>
-      <div className="absolute inset-x-0 bottom-2 flex justify-center gap-4">
-        <button type="button" onClick={() => fly("left")} className="h-16 w-16 rounded-full bg-clay text-2xl text-card" aria-label="Отказаться">
-          ←
+      <div className="absolute inset-x-0 bottom-0 flex justify-center gap-3">
+        <button
+          type="button"
+          onClick={() => fly("left")}
+          className="h-14 min-w-28 rounded-full bg-clay px-5 text-base font-extrabold text-card transition-transform duration-150 active:scale-[0.96]"
+          aria-label="Отказаться"
+        >
+          Мимо
         </button>
-        <button type="button" onClick={() => fly("right")} className="h-16 w-16 rounded-full bg-moss text-2xl text-ink" aria-label="Взять дело">
-          →
+        <button
+          type="button"
+          onClick={() => fly("right")}
+          className="h-14 min-w-28 rounded-full bg-moss px-5 text-base font-extrabold text-ink transition-transform duration-150 active:scale-[0.96]"
+          aria-label="Откликнуться"
+        >
+          Беру
         </button>
       </div>
     </div>
   );
 }
 
-function ProfileView({ userId, onBack }: { userId: string; onBack: () => void }) {
-  const { me, userById, reviewsAbout, ratingOf, doneCount, postedDoneCount, reviewSlots, addReview, leave } =
+function PosterFace({
+  job,
+  client,
+  onOpenProfile,
+}: {
+  job: Job;
+  client?: User;
+  onOpenProfile: (id: string) => void;
+}) {
+  const pay = payParts(job);
+  return (
+    <div className="flex h-full flex-col p-5">
+      <h2 className="mt-16 font-display text-4xl leading-[0.95]">{job.title}</h2>
+      {job.details ? <p className="mt-3 line-clamp-3 text-base leading-snug text-ink/70">{job.details}</p> : null}
+      {pay ? (
+        <p className="mt-4 font-display text-5xl leading-none">
+          {pay.amount}
+          <span className="ml-2 font-sans text-base font-bold text-ink/70">{pay.unit}</span>
+        </p>
+      ) : null}
+      <div className="mt-auto flex flex-wrap gap-2">
+        {job.scheduledAt ? <span className="rounded-full bg-black/10 px-3 py-1.5 text-sm font-bold">{formatWhen(job.scheduledAt)}</span> : null}
+        <span className="rounded-full bg-black/10 px-3 py-1.5 text-sm font-bold">{spotsLine(job)}</span>
+      </div>
+      <button
+        type="button"
+        onClick={() => client && onOpenProfile(client.id)}
+        className="mt-3 flex items-center gap-3 bg-transparent text-left"
+      >
+        <span className="grid h-10 w-10 place-items-center rounded-full bg-moss font-display text-sm text-ink">
+          {client?.name.slice(0, 1) ?? "?"}
+        </span>
+        <span>
+          <span className="block text-xs text-ink/70">отдаёт</span>
+          <span className="block text-sm font-extrabold">{client?.name}</span>
+        </span>
+      </button>
+    </div>
+  );
+}
+
+function ProfileView({
+  userId,
+  onBack,
+  onOpenProfile,
+}: {
+  userId: string;
+  onBack: () => void;
+  onOpenProfile: (id: string) => void;
+}) {
+  const { me, userById, reviewsAbout, ratingOf, doneCount, postedDoneCount, reviewSlots, addReview } =
     useStore();
   const user = userById(userId);
   const [score, setScore] = useState(5);
@@ -571,7 +1693,7 @@ function ProfileView({ userId, onBack }: { userId: string; onBack: () => void })
   return (
     <section className="pt-16">
       {!mine ? (
-        <button type="button" onClick={onBack} className="text-sm font-bold text-moss">
+        <button type="button" onClick={onBack} className="bg-transparent text-sm font-bold text-moss">
           К делам
         </button>
       ) : null}
@@ -581,6 +1703,7 @@ function ProfileView({ userId, onBack }: { userId: string; onBack: () => void })
         <Stat label="Сделано" value={String(doneCount(user.id))} />
         <Stat label="Выполнили" value={String(postedDoneCount(user.id))} />
       </dl>
+      {mine ? <MyJobs onOpenProfile={onOpenProfile} /> : null}
       {slots.length ? (
         <form
           className="mt-6 space-y-2"
@@ -638,11 +1761,6 @@ function ProfileView({ userId, onBack }: { userId: string; onBack: () => void })
         ))}
         {!reviews.length ? <Empty text="Отзывов пока нет." /> : null}
       </ul>
-      {mine ? (
-        <button type="button" onClick={leave} className="mt-6 w-full rounded-2xl bg-white/5 py-4 font-bold">
-          Выйти
-        </button>
-      ) : null}
     </section>
   );
 }

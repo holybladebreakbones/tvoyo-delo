@@ -17,9 +17,60 @@ body,
 
 body {
   margin: 0;
-  background: #10140f;
-  color: #f3efe4;
+  background: var(--color-ink);
+  color: var(--color-card);
   font-family: var(--font-sans);
+}
+
+html[data-theme="light"] {
+  color-scheme: light;
+  --color-ink: #f7f4ec;
+  --color-card: #171c16;
+  background: #f7f4ec;
+}
+
+html[data-theme="light"] .text-ink {
+  color: #171c16;
+}
+
+html[data-theme="light"] .text-ink\/60 {
+  color: color-mix(in oklab, #171c16 60%, transparent);
+}
+
+html[data-theme="light"] .text-ink\/70 {
+  color: color-mix(in oklab, #171c16 70%, transparent);
+}
+
+html[data-theme="light"] .text-moss {
+  color: #1f6b3a;
+}
+
+html[data-theme="light"] .bg-card {
+  background-color: #ffffff;
+}
+
+html[data-theme="light"] .bg-card\/70 {
+  background-color: color-mix(in oklab, #ffffff 70%, transparent);
+}
+
+html[data-theme="light"] .bg-white\/5 {
+  background-color: rgb(23 28 22 / 0.06);
+}
+
+html[data-theme="light"] .bg-white\/10 {
+  background-color: rgb(23 28 22 / 0.08);
+}
+
+html[data-theme="light"] input,
+html[data-theme="light"] textarea,
+html[data-theme="light"] select,
+.field-line {
+  border: 1px solid #000;
+}
+
+html[data-theme="light"] ::placeholder {
+  color: #171c16;
+  opacity: 1;
 }
 
 button,
@@ -28,10 +79,19 @@ textarea {
   font: inherit;
 }
 
-@keyframes when-in {
+@keyframes soft-in {
   from {
     opacity: 0;
-    transform: translateY(16px);
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes soft-sheet {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
   }
   to {
     opacity: 1;
@@ -39,10 +99,19 @@ textarea {
   }
 }
 
-@keyframes when-swap {
+@keyframes pop-back {
   from {
     opacity: 0;
-    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes pop-card {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
   }
   to {
     opacity: 1;
@@ -50,30 +119,144 @@ textarea {
   }
 }
 
-.when-pop {
-  animation: when-in 220ms ease-out;
+@keyframes pop-sheet {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
-.when-swap {
-  animation: when-swap 180ms ease-out;
+@keyframes pop-back-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
 }
 
-.when-choice {
-  transition:
-    transform 160ms ease,
-    background-color 160ms ease,
-    color 160ms ease;
+@keyframes pop-card-out {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
 }
 
-.when-choice:active {
-  transform: scale(0.97);
+@keyframes pop-sheet-out {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+}
+
+@keyframes digit-up {
+  from {
+    opacity: 0.4;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes digit-down {
+  from {
+    opacity: 0.4;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.soft-in {
+  animation: soft-in 140ms ease-out;
+}
+
+.soft-sheet {
+  animation: soft-sheet 160ms ease-out;
+}
+
+.pop-back {
+  animation: pop-back 160ms ease-out;
+}
+
+.pop-card {
+  animation: pop-card 180ms ease-out;
+}
+
+.pop-sheet {
+  animation: pop-sheet 200ms ease-out;
+}
+
+.pop-out.pop-back {
+  animation: pop-back-out 180ms ease-in forwards;
+}
+
+.pop-out.pop-card {
+  animation: pop-card-out 180ms ease-in forwards;
+}
+
+.pop-out.pop-sheet {
+  animation: pop-sheet-out 200ms ease-in forwards;
+}
+
+.pop-out {
+  pointer-events: none;
+}
+
+.time-pop {
+  animation: soft-sheet 160ms ease-out;
+}
+
+.digit-up {
+  animation: digit-up 120ms ease-out;
+}
+
+.digit-down {
+  animation: digit-down 120ms ease-out;
+}
+
+@keyframes msg-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.msg-in {
+  animation: msg-in 220ms ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .when-pop,
-  .when-swap,
-  .when-choice {
+  .soft-in,
+  .soft-sheet,
+  .time-pop,
+  .pop-back,
+  .pop-card,
+  .pop-sheet,
+  .pop-out,
+  .digit-up,
+  .digit-down,
+  .msg-in {
     animation: none;
-    transition: none;
   }
 }

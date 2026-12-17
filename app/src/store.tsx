@@ -1,72 +1,40 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
-import { hashPassword, normalizeLogin, phoneDigits } from "./auth";
-import type { Db, Job, Notice, RegisterInput, Review, User } from "./types";
+import { applyOp, crewOf, GROUP, messageInChannel, readByUser, seedShared, spotsOf, type Op, type Shared } from "./apply";
+import { hashPassword, phoneDigits } from "./auth";
+import type { Db, Job, Message, PayUnit, RegisterInput, Review, User } from "./types";
 
 const KEY = "delo-db-v2";
+const SESSION = "delo-session";
 
 function uid() {
   return crypto.randomUUID();
 }
 
-function seed(): Db {
-  const lena: User = {
-    id: "demo-lena",
-    name: "Лена",
-    login: "lena",
-    phone: "79000000001",
-    passwordSalt: "lena-salt",
-    passwordHash: "d7ad252cc23b101df153d4471badfb17be1c0fffe941ad98c5c6f93486bd6214",
-  };
-  return {
-    users: [lena],
-    jobs: [
-      {
-        id: "demo-sofa",
-        clientId: lena.id,
-        title: "Спустить диван",
-        details: "Второй этаж, лифта нет. Диван у двери, нужен один человек.",
-        minutes: 40,
-        createdAt: Date.now() - 1000 * 60 * 12,
-        status: "open",
-      },
-    ],
-    swipes: [],
-    notices: [
-      {
-        id: "demo-notice",
-        audience: "workers",
-        jobId: "demo-sofa",
-        text: "Новое дело: Спустить диван · 40 мин",
-        createdAt: Date.now(),
-      },
-    ],
-    reads: [],
-    reviews: [],
-    sessionId: null,
-  };
+function isRefusal(text: string) {
+  return /выбрали другого|набор закрыт|снял вас|отменил|отказано/.test(text);
 }
 
-function load(): Db {
+function readLocal(): { shared: Shared; sessionId: string | null } | null {
   const raw = localStorage.getItem(KEY);
-  if (!raw) return seed();
+  if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Db;
-    if (!parsed.reviews || !parsed.users[0]?.login) return seed();
-    return parsed;
+    if (!parsed.reviews || !parsed.users[0]?.login) return null;
+    if (!parsed.messages) parsed.messages = [];
+    const { sessionId, ...shared } = parsed;
+    return { shared, sessionId };
   } catch {
-    return seed();
+    return null;
   }
-}
-
-function notice(partial: Omit<Notice, "id" | "createdAt">): Notice {
-  return { ...partial, id: uid(), createdAt: Date.now() };
 }
 
 type Store = {
@@ -75,15 +43,24 @@ type Store = {
   login: (identifier: string, password: string) => Promise<string | null>;
   register: (input: RegisterInput) => Promise<string | null>;
   leave: () => void;
-  postJob: (title: string, details: string, scheduledAt: number) => void;
+  postJob: (title: string, details: string, scheduledAt: number, amount: number, unit: PayUnit, spots: number) => void;
   seeJob: (jobId: string) => void;
   swipe: (jobId: string, dir: "left" | "right") => void;
   closeJob: (jobId: string, status: "done" | "failed") => void;
+  confirmDone: (jobId: string) => void;
+  cancelJob: (jobId: string) => void;
+  pickWorker: (jobId: string, workerId: string) => void;
+  dropWorker: (jobId: string, workerId: string) => void;
+  startJob: (jobId: string) => void;
+  sendMessage: (jobId: string, text: string, withId: string) => void;
+  markRead: (jobId: string, withId: string) => void;
+  messagesFor: (jobId: string, withId: string) => Message[];
   addReview: (jobId: string, targetId: string, score: number, text: string) => void;
   markSeen: () => void;
+  dismissNotice: (noticeId: string) => void;
   deck: Job[];
   myJobs: Job[];
-  activeJob: Job | null;
+  activeJobs: Job[];
   fresh: number;
   userById: (id: string) => User | undefined;
   reviewsAbout: (userId: string) => Review[];
@@ -96,67 +73,92 @@ type Store = {
 const Ctx = createContext<Store | null>(null);
 
 export function StoreProvider({ children }: { children: ReactNode }) {
-  const [db, setDb] = useState<Db>(() => load());
+  const [shared, setShared] = useState<Shared>(seedShared);
+  const [sessionId, setSessionId] = useState<string | null>(() => localStorage.getItem(SESSION));
+  const rev = useRef(0);
+  const queued = useRef(Promise.resolve());
+  const ready = useRef(false);
+  const pending = useRef<Array<{ op: Op; resolve: (db: Shared | null) => void }>>([]);
+  const db = useMemo<Db>(() => ({ ...shared, sessionId }), [shared, sessionId]);
 
   useEffect(() => {
-    localStorage.setItem(KEY, JSON.stringify(db));
-  }, [db]);
+    if (sessionId) localStorage.setItem(SESSION, sessionId);
+    else localStorage.removeItem(SESSION);
+  }, [sessionId]);
 
-  useEffect(() => {
-    const onStorage = (event: StorageEvent) => {
-      if (event.key === KEY && event.newValue) {
-        setDb(JSON.parse(event.newValue) as Db);
+  const send = useCallback((op: Op) => {
+    const task = queued.current.then(async () => {
+      const res = await fetch("/api/op", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(op),
+      });
+      if (!res.ok) return null;
+      const body = (await res.json()) as { rev: number; db: Shared };
+      if (body.rev >= rev.current) {
+        rev.current = body.rev;
+        setShared(body.db);
       }
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
+      return body.db;
+    });
+    queued.current = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
   }, []);
 
-  useEffect(() => {
-    const tick = () => {
-      setDb((prev) => {
-        const now = Date.now();
-        const expired = prev.jobs.filter(
-          (job) =>
-            job.status === "taken" &&
-            job.takenAt != null &&
-            now >= job.takenAt + job.minutes * 60_000,
-        );
-        if (!expired.length) return prev;
-        const ids = new Set(expired.map((job) => job.id));
-        const extra = expired.flatMap((job) => {
-          const worker = prev.users.find((user) => user.id === job.workerId);
-          const items = [
-            notice({
-              audience: "user",
-              userId: job.clientId,
-              jobId: job.id,
-              text: `Время вышло: «${job.title}» не выполнено`,
-            }),
-          ];
-          if (worker) {
-            items.push(
-              notice({
-                audience: "user",
-                userId: worker.id,
-                jobId: job.id,
-                text: `Время вышло: «${job.title}» не выполнено`,
-              }),
-            );
-          }
-          return items;
+  const commit = useCallback(
+    (op: Op) => {
+      setShared((prev) => applyOp(prev, op));
+      if (!ready.current) {
+        return new Promise<Shared | null>((resolve) => {
+          pending.current.push({ op, resolve });
         });
-        return {
-          ...prev,
-          jobs: prev.jobs.map((job) =>
-            ids.has(job.id) ? { ...job, status: "failed" } : job,
-          ),
-          notices: [...extra, ...prev.notices],
-        };
-      });
+      }
+      return send(op);
+    },
+    [send],
+  );
+
+  useEffect(() => {
+    let stop = false;
+    const applyRemote = (body: { rev: number; db: Shared }) => {
+      if (stop || body.rev <= rev.current) return;
+      rev.current = body.rev;
+      setShared(body.db);
     };
-    const id = window.setInterval(tick, 1000);
-    return () => window.clearInterval(id);
+    const pull = async () => {
+      const res = await fetch("/api/db");
+      if (!res.ok) return;
+      applyRemote((await res.json()) as { rev: number; db: Shared });
+    };
+    void (async () => {
+      const res = await fetch("/api/db");
+      if (!res.ok || stop) return;
+      const current = (await res.json()) as { rev: number; fresh: boolean; db: Shared };
+      const local = readLocal();
+      if (!localStorage.getItem(SESSION) && local?.sessionId) setSessionId(local.sessionId);
+      if (current.fresh && local) {
+        const adopted = await fetch("/api/adopt", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(local.shared),
+        });
+        if (adopted.ok) applyRemote((await adopted.json()) as { rev: number; db: Shared });
+        else applyRemote(current);
+      } else {
+        applyRemote(current);
+      }
+      ready.current = true;
+      const waiting = pending.current.splice(0);
+      for (const item of waiting) item.resolve(await send(item.op));
+    })();
+    const id = window.setInterval(() => void pull(), 1200);
+    return () => {
+      stop = true;
+      window.clearInterval(id);
+    };
   }, []);
 
   const api = useMemo<Store>(() => {
@@ -179,15 +181,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           (job) =>
             job.status === "open" &&
             job.clientId !== me.id &&
-            !db.swipes.some((swipe) => swipe.jobId === job.id && swipe.userId === me.id),
+            !db.swipes.some((swipe) => swipe.jobId === job.id && swipe.userId === me.id && swipe.dir === "right"),
         )
       : [];
 
     const myJobs = me ? db.jobs.filter((job) => job.clientId === me.id) : [];
 
-    const activeJob = me
-      ? (db.jobs.find((job) => job.workerId === me.id && job.status === "taken") ?? null)
-      : null;
+    const activeJobs = me
+      ? db.jobs
+          .filter((job) => crewOf(job).includes(me.id) && (job.status === "taken" || job.status === "open"))
+          .sort((a, b) => (a.scheduledAt ?? a.takenAt ?? 0) - (b.scheduledAt ?? b.takenAt ?? 0))
+      : [];
 
     const reviewsAbout = (userId: string) =>
       db.reviews
@@ -201,7 +205,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     };
 
     const doneCount = (userId: string) =>
-      db.jobs.filter((job) => job.workerId === userId && job.status === "done").length;
+      db.jobs.filter((job) => job.status === "done" && crewOf(job).includes(userId)).length;
 
     const postedDoneCount = (userId: string) =>
       db.jobs.filter((job) => job.clientId === userId && job.status === "done").length;
@@ -210,11 +214,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (!me || me.id === targetId) return [];
       return db.jobs.filter((job) => {
         const closed = job.status === "done" || job.status === "failed";
+        const crew = crewOf(job);
         const pair =
-          (job.clientId === me.id && job.workerId === targetId) ||
-          (job.workerId === me.id && job.clientId === targetId);
+          (job.clientId === me.id && crew.includes(targetId)) ||
+          (crew.includes(me.id) && job.clientId === targetId);
         const already = db.reviews.some(
-          (review) => review.jobId === job.id && review.authorId === me.id,
+          (review) => review.jobId === job.id && review.authorId === me.id && review.targetId === targetId,
         );
         return closed && pair && !already;
       });
@@ -226,68 +231,65 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       userById,
       deck,
       myJobs,
-      activeJob,
+      activeJobs,
       fresh: visibleNotices.filter((item) => !readIds.has(item.id)).length,
       reviewsAbout,
       ratingOf,
       doneCount,
       postedDoneCount,
       reviewSlots,
-      login: async (identifier, password) => {
-        const key = normalizeLogin(identifier);
-        const phone = phoneDigits(identifier);
-        const user = db.users.find(
-          (item) => item.login === key || (phone.length > 0 && item.phone === phone),
-        );
-        if (!user) return "Неверный логин или пароль";
+      messagesFor: (jobId, withId) =>
+        db.messages
+          .filter((message) => {
+            if (message.jobId !== jobId) return false;
+            if (withId === GROUP) {
+              if (message.withId === GROUP) return true;
+              const crew = crewOf(db.jobs.find((job) => job.id === jobId) ?? {});
+              return crew.length === 1 && (message.withId === crew[0] || !message.withId);
+            }
+            const workerId = db.jobs.find((job) => job.id === jobId)?.workerId;
+            return message.withId === withId || (!message.withId && withId === workerId);
+          })
+          .sort((a, b) => a.createdAt - b.createdAt),
+      login: async (phoneInput, password) => {
+        const phone = phoneDigits(phoneInput);
+        if (phone.length !== 11) return "Телефон — 11 цифр, с +7";
+        const user = db.users.find((item) => item.phone === phone);
+        if (!user) return "Неверный телефон или пароль";
         const hash = await hashPassword(user.passwordSalt, password);
-        if (hash !== user.passwordHash) return "Неверный логин или пароль";
-        setDb((prev) => ({ ...prev, sessionId: user.id }));
+        if (hash !== user.passwordHash) return "Неверный телефон или пароль";
+        setSessionId(user.id);
         return null;
       },
       register: async (input) => {
         const name = input.name.trim();
-        const loginName = normalizeLogin(input.login);
         const phone = phoneDigits(input.phone);
-        if (!name || !loginName) return "Заполни имя и логин";
+        if (!name) return "Заполни имя";
         if (phone.length !== 11) return "Телефон — 11 цифр, с +7";
         if (input.password.length < 6) return "Пароль короче 6 символов";
-        if (db.users.some((user) => user.login === loginName)) return "Логин занят";
-        if (db.users.some((user) => user.phone === phone)) return "Телефон занят";
+        if (db.users.some((user) => user.phone === phone || user.login === phone)) return "Телефон занят";
         const passwordSalt = uid();
         const passwordHash = await hashPassword(passwordSalt, input.password);
         const user: User = {
           id: uid(),
           name,
-          login: loginName,
+          login: phone,
           phone,
           passwordSalt,
           passwordHash,
         };
-        setDb((prev) => ({
-          ...prev,
-          users: [...prev.users, user],
-          sessionId: user.id,
-        }));
+        const saved = await commit({ id: uid(), type: "register", user });
+        if (!saved?.users.some((item) => item.id === user.id)) return "Телефон занят";
+        setSessionId(user.id);
         return null;
       },
-      leave: () => setDb((prev) => ({ ...prev, sessionId: null })),
+      leave: () => setSessionId(null),
       seeJob: (jobId) => {
         if (!me) return;
-        setDb((prev) => {
-          const job = prev.jobs.find((item) => item.id === jobId);
-          const views = job?.views ?? [];
-          if (!job || job.clientId === me.id || views.includes(me.id)) return prev;
-          return {
-            ...prev,
-            jobs: prev.jobs.map((item) =>
-              item.id === jobId ? { ...item, views: [...views, me.id] } : item,
-            ),
-          };
-        });
+        void commit({ id: uid(), type: "see", jobId, userId: me.id });
       },
-      postJob: (title, details, scheduledAt) => {
-        if (!me) return;
+      postJob: (title, details, scheduledAt, amount, unit, spots) => {
+        if (!me || !amount || !unit) return;
         const job: Job = {
           id: uid(),
           clientId: me.id,
@@ -298,120 +300,165 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           status: "open",
           views: [],
           scheduledAt,
+          spots: spotsOf({ spots }),
+          payAmount: amount,
+          payUnit: unit,
         };
-        setDb((prev) => ({
-          ...prev,
-          jobs: [job, ...prev.jobs],
-          notices: [
-            notice({
-              audience: "workers",
-              jobId: job.id,
-              text: `Новое дело: ${job.title}`,
-            }),
-            ...prev.notices,
-          ],
-        }));
+        void commit({
+          id: uid(),
+          type: "post",
+          job,
+          notice: {
+            id: uid(),
+            audience: "workers",
+            jobId: job.id,
+            text: `Новое дело: ${job.title}`,
+            createdAt: Date.now(),
+          },
+        });
       },
       swipe: (jobId, dir) => {
         if (!me) return;
-        setDb((prev) => {
-          if (prev.swipes.some((swipe) => swipe.jobId === jobId && swipe.userId === me.id)) {
-            return prev;
-          }
-          const swipes = [...prev.swipes, { jobId, userId: me.id, dir }];
-          if (dir === "left") return { ...prev, swipes };
-          const job = prev.jobs.find((item) => item.id === jobId);
-          if (!job || job.status !== "open" || job.clientId === me.id) return { ...prev, swipes };
-          return {
-            ...prev,
-            swipes,
-            jobs: prev.jobs.map((item) =>
-              item.id === jobId
-                ? { ...item, status: "taken" as const, workerId: me.id, takenAt: Date.now() }
-                : item,
-            ),
-            notices: [
-              notice({
-                audience: "user",
-                userId: job.clientId,
-                jobId,
-                text: `${me.name} берёт «${job.title}»`,
-              }),
-              ...prev.notices,
-            ],
-          };
-        });
+        void commit({ id: uid(), type: "swipe", jobId, userId: me.id, name: me.name, dir, noticeId: uid() });
+      },
+      pickWorker: (jobId, workerId) => {
+        if (!me) return;
+        void commit({ id: uid(), type: "pick", jobId, userId: me.id, name: me.name, workerId, noticeId: uid() });
+      },
+      dropWorker: (jobId, workerId) => {
+        if (!me) return;
+        void commit({ id: uid(), type: "unpick", jobId, userId: me.id, name: me.name, workerId, noticeId: uid() });
+      },
+      startJob: (jobId) => {
+        if (!me) return;
+        void commit({ id: uid(), type: "start", jobId, userId: me.id, name: me.name, noticeId: uid() });
       },
       closeJob: (jobId, status) => {
         if (!me) return;
-        setDb((prev) => {
-          const job = prev.jobs.find((item) => item.id === jobId);
-          if (!job || job.status !== "taken") return prev;
-          const worker = job.workerId === me.id;
-          const client = job.clientId === me.id;
-          if (status === "done" && !worker) return prev;
-          if (status === "failed" && !worker && !client) return prev;
-          const otherId = worker ? job.clientId : job.workerId;
-          const text =
-            status === "done"
-              ? `${me.name} закончил «${job.title}»`
-              : `${me.name} отметил «${job.title}» как невыполненное`;
-          return {
-            ...prev,
-            jobs: prev.jobs.map((item) => (item.id === jobId ? { ...item, status } : item)),
-            notices: otherId
-              ? [notice({ audience: "user", userId: otherId, jobId, text }), ...prev.notices]
-              : prev.notices,
+        void commit({ id: uid(), type: "close", jobId, userId: me.id, name: me.name, status, noticeId: uid() });
+      },
+      confirmDone: (jobId) => {
+        if (!me) return;
+        void commit({ id: uid(), type: "confirm", jobId, userId: me.id, name: me.name, noticeId: uid() });
+      },
+      sendMessage: (jobId, text, withId) => {
+        if (!me) return;
+        const clean = text.trim();
+        if (!clean || !withId) return;
+        const job = db.jobs.find((item) => item.id === jobId);
+        if (!job || (job.status !== "open" && job.status !== "taken")) return;
+        const crew = crewOf(job);
+        if (withId === GROUP) {
+          if (!crew.length || (me.id !== job.clientId && !crew.includes(me.id))) return;
+          const members = [job.clientId, ...crew];
+          const message: Message = {
+            id: uid(),
+            jobId,
+            authorId: me.id,
+            withId: GROUP,
+            text: clean,
+            createdAt: Date.now(),
           };
+          void commit({
+            id: uid(),
+            type: "message",
+            message,
+            notice: members
+              .filter((userId, index) => userId !== me.id && members.indexOf(userId) === index)
+              .map((userId) => ({
+                id: uid(),
+                audience: "user" as const,
+                userId,
+                jobId,
+                text: `${me.name}: ${clean}`,
+                createdAt: Date.now(),
+              })),
+          });
+          return;
+        }
+        if (me.id !== job.clientId && me.id !== withId) return;
+        const otherId = me.id === withId ? job.clientId : withId;
+        const message: Message = {
+          id: uid(),
+          jobId,
+          authorId: me.id,
+          withId,
+          text: clean,
+          createdAt: Date.now(),
+        };
+        void commit({
+          id: uid(),
+          type: "message",
+          message,
+          notice: otherId
+            ? {
+                id: uid(),
+                audience: "user",
+                userId: otherId,
+                jobId,
+                text: `${me.name}: ${clean}`,
+                createdAt: Date.now(),
+              }
+            : null,
         });
+      },
+      markRead: (jobId, withId) => {
+        if (!me) return;
+        const job = db.jobs.find((item) => item.id === jobId);
+        if (!job) return;
+        const unread = db.messages.some(
+          (message) =>
+            messageInChannel(message, jobId, withId, job) &&
+            message.authorId !== me.id &&
+            !readByUser(message, me.id),
+        );
+        if (!unread) return;
+        void commit({ id: uid(), type: "receipt", jobId, withId, userId: me.id, at: Date.now() });
+      },
+      cancelJob: (jobId) => {
+        if (!me) return;
+        void commit({ id: uid(), type: "cancel", jobId, userId: me.id, name: me.name, noticeId: uid() });
       },
       addReview: (jobId, targetId, score, text) => {
         if (!me) return;
         const clean = text.trim();
         if (!clean || score < 1 || score > 5) return;
-        setDb((prev) => {
-          const job = prev.jobs.find((item) => item.id === jobId);
-          if (!job || (job.status !== "done" && job.status !== "failed")) return prev;
-          const pair =
-            (job.clientId === me.id && job.workerId === targetId) ||
-            (job.workerId === me.id && job.clientId === targetId);
-          if (!pair) return prev;
-          if (prev.reviews.some((review) => review.jobId === jobId && review.authorId === me.id)) {
-            return prev;
-          }
-          const review: Review = {
-            id: uid(),
-            jobId,
-            authorId: me.id,
-            targetId,
-            outcome: job.status,
-            score,
-            text: clean,
-            createdAt: Date.now(),
-          };
-          return { ...prev, reviews: [review, ...prev.reviews] };
-        });
+        const job = db.jobs.find((item) => item.id === jobId);
+        if (!job || (job.status !== "done" && job.status !== "failed")) return;
+        const review: Review = {
+          id: uid(),
+          jobId,
+          authorId: me.id,
+          targetId,
+          outcome: job.status,
+          score,
+          text: clean,
+          createdAt: Date.now(),
+        };
+        void commit({ id: uid(), type: "review", review });
       },
       markSeen: () => {
         if (!me) return;
-        setDb((prev) => {
-          const mine = prev.notices.filter((item) => {
-            if (item.audience === "user") return item.userId === me.id;
-            const job = prev.jobs.find((entry) => entry.id === item.jobId);
-            return job?.clientId !== me.id;
-          });
-          const have = new Set(
-            prev.reads.filter((mark) => mark.userId === me.id).map((mark) => mark.noticeId),
-          );
-          const extra = mine
-            .filter((item) => !have.has(item.id))
-            .map((item) => ({ userId: me.id, noticeId: item.id }));
-          if (!extra.length) return prev;
-          return { ...prev, reads: [...prev.reads, ...extra] };
+        const mine = db.notices.filter((item) => {
+          if (item.audience === "user") return item.userId === me.id;
+          const job = db.jobs.find((entry) => entry.id === item.jobId);
+          return job?.clientId !== me.id;
         });
+        const have = new Set(db.reads.filter((mark) => mark.userId === me.id).map((mark) => mark.noticeId));
+        const noticeIds = mine
+          .filter((item) => !have.has(item.id) && !isRefusal(item.text))
+          .map((item) => item.id);
+        if (!noticeIds.length) return;
+        void commit({ id: uid(), type: "read", userId: me.id, noticeIds });
+      },
+      dismissNotice: (noticeId) => {
+        if (!me) return;
+        const have = db.reads.some((mark) => mark.userId === me.id && mark.noticeId === noticeId);
+        if (have) return;
+        void commit({ id: uid(), type: "read", userId: me.id, noticeIds: [noticeId] });
       },
     };
-  }, [db]);
+  }, [commit, db]);
 
   return <Ctx.Provider value={api}>{children}</Ctx.Provider>;
 }

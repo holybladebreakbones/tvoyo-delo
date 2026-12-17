@@ -7,7 +7,11 @@ export type User = {
   passwordHash: string;
 };
 
-export type JobStatus = "open" | "taken" | "done" | "failed";
+export type JobStatus = "open" | "taken" | "done" | "failed" | "cancelled";
+
+export type Pay = "cash" | "transfer";
+
+export type PayUnit = "hour" | "job";
 
 export type Job = {
   id: string;
@@ -17,10 +21,19 @@ export type Job = {
   minutes: number;
   createdAt: number;
   status: JobStatus;
+  spots?: number;
+  started?: boolean;
   workerId?: string;
+  workerIds?: string[];
   takenAt?: number;
   views?: string[];
   scheduledAt?: number;
+  termsOk?: string[];
+  pay?: Pay;
+  payOk?: string[];
+  payAmount?: number;
+  payUnit?: PayUnit;
+  doneOk?: boolean;
 };
 
 export type Swipe = {
@@ -43,6 +56,17 @@ export type ReadMark = {
   noticeId: string;
 };
 
+export type Message = {
+  id: string;
+  jobId: string;
+  authorId: string;
+  withId: string;
+  text: string;
+  createdAt: number;
+  readAt?: number;
+  readBy?: string[];
+};
+
 export type Review = {
   id: string;
   jobId: string;
@@ -61,12 +85,12 @@ export type Db = {
   notices: Notice[];
   reads: ReadMark[];
   reviews: Review[];
+  messages: Message[];
   sessionId: string | null;
 };
 
 export type RegisterInput = {
   name: string;
-  login: string;
   phone: string;
   password: string;
 };
