@@ -1,4 +1,6 @@
-import type { Db, Job, Message, Notice, Review, User } from "./types";
+import { ADMIN_PHONE } from "./admin";
+import { phoneDigits } from "./auth";
+import type { Db, Job, Message, Notice, Review, SupportNote, SupportTicket, User } from "./types";
 
 export const GROUP = "all";
 
@@ -78,10 +80,80 @@ export type Op =
   | { id: string; type: "message"; message: Message; notice: Notice | Notice[] | null }
   | { id: string; type: "receipt"; jobId: string; withId: string; userId: string; at: number }
   | { id: string; type: "review"; review: Review }
+  | { id: string; type: "ban"; adminId: string; userId: string; banned: boolean }
+  | { id: string; type: "support"; note: SupportNote }
+  | { id: string; type: "support-reply"; adminId: string; ticketId: string; messageId: string; text: string; at: number }
+  | { id: string; type: "support-close"; adminId: string; ticketId: string }
+  | { id: string; type: "support-read"; userId: string; at: number }
+  | { id: string; type: "support-admin-read"; adminId: string; ticketId: string; at: number }
+  | { id: string; type: "reset"; adminId: string }
   | { id: string; type: "read"; userId: string; noticeIds: string[] };
 
+export function migrateSupport(raw: unknown): SupportTicket[] {
+  if (!Array.isArray(raw)) return [];
+  const tickets = raw.map((item) => {
+    const ticket = item as SupportTicket & SupportNote;
+    if (Array.isArray(ticket.messages)) {
+      return {
+        id: ticket.id,
+        userId: ticket.userId,
+        closed: !!ticket.closed,
+        createdAt: ticket.createdAt,
+        updatedAt: ticket.updatedAt ?? ticket.createdAt,
+        userReadAt: ticket.userReadAt,
+        adminReadAt: ticket.adminReadAt,
+        messages: ticket.messages,
+      };
+    }
+    return {
+      id: ticket.id,
+      userId: ticket.userId,
+      closed: false,
+      createdAt: ticket.createdAt,
+      updatedAt: ticket.createdAt,
+      messages: [
+        {
+          id: ticket.id,
+          authorId: ticket.userId,
+          fromAdmin: false,
+          text: ticket.text,
+          createdAt: ticket.createdAt,
+        },
+      ],
+    };
+  });
+  const byUser = new Map<string, SupportTicket>();
+  for (const ticket of tickets) {
+    const prev = byUser.get(ticket.userId);
+    if (!prev) {
+      byUser.set(ticket.userId, {
+        ...ticket,
+        messages: [...ticket.messages].sort((a, b) => a.createdAt - b.createdAt),
+      });
+      continue;
+    }
+    const seen = new Set(prev.messages.map((message) => message.id));
+    const messages = [...prev.messages, ...ticket.messages.filter((message) => !seen.has(message.id))].sort(
+      (a, b) => a.createdAt - b.createdAt,
+    );
+    byUser.set(ticket.userId, {
+      id: prev.id,
+      userId: ticket.userId,
+      closed: prev.closed && ticket.closed,
+      createdAt: Math.min(prev.createdAt, ticket.createdAt),
+      updatedAt: Math.max(prev.updatedAt, ticket.updatedAt),
+      userReadAt: Math.max(prev.userReadAt ?? 0, ticket.userReadAt ?? 0) || undefined,
+      adminReadAt: Math.max(prev.adminReadAt ?? 0, ticket.adminReadAt ?? 0) || undefined,
+      messages,
+    });
+  }
+  return [...byUser.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
 export function normalizeShared(db: Shared): Shared {
-  let changed = false;
+  const support = migrateSupport(db.support);
+  if (support !== db.support) db = { ...db, support };
+  let changed = support !== db.support;
   const jobs = db.jobs.map((job) => {
     const spots = spotsOf(job);
     const crew = crewOf(job);
@@ -129,6 +201,7 @@ export function seedShared(): Shared {
     reads: [],
     reviews: [],
     messages: [],
+    support: [],
   };
 }
 
@@ -435,6 +508,126 @@ export function applyOp(db: Shared, op: Op): Shared {
       (crew.includes(op.review.authorId) && job.clientId === op.review.targetId);
     if (!pair) return db;
     return { ...db, reviews: [op.review, ...db.reviews] };
+  }
+  if (op.type === "ban") {
+    const admin = db.users.find((user) => user.id === op.adminId);
+    const target = db.users.find((user) => user.id === op.userId);
+    if (!admin || phoneDigits(admin.phone) !== ADMIN_PHONE || !target || phoneDigits(target.phone) === ADMIN_PHONE) return db;
+    if (!!target.banned === op.banned) return db;
+    return {
+      ...db,
+      users: db.users.map((user) => (user.id === op.userId ? { ...user, banned: op.banned } : user)),
+    };
+  }
+  if (op.type === "support") {
+    const text = op.note.text.trim();
+    const tickets = migrateSupport(db.support);
+    if (!text || tickets.some((ticket) => ticket.messages.some((message) => message.id === op.note.id))) return db;
+    if (!db.users.some((user) => user.id === op.note.userId)) return db;
+    const open = tickets.find((ticket) => ticket.userId === op.note.userId);
+    if (open?.closed) return db;
+    const message = {
+      id: op.note.id,
+      authorId: op.note.userId,
+      fromAdmin: false,
+      text,
+      createdAt: op.note.createdAt,
+    };
+    if (open) {
+      return {
+        ...db,
+        support: tickets.map((ticket) =>
+          ticket.id === open.id
+            ? { ...ticket, updatedAt: op.note.createdAt, messages: [...ticket.messages, message] }
+            : ticket,
+        ),
+      };
+    }
+    return {
+      ...db,
+      support: [
+        {
+          id: op.note.id,
+          userId: op.note.userId,
+          closed: false,
+          createdAt: op.note.createdAt,
+          updatedAt: op.note.createdAt,
+          messages: [message],
+        },
+        ...tickets,
+      ],
+    };
+  }
+  if (op.type === "support-reply") {
+    const admin = db.users.find((user) => user.id === op.adminId);
+    const text = op.text.trim();
+    const tickets = migrateSupport(db.support);
+    const ticket = tickets.find((item) => item.id === op.ticketId);
+    if (!admin || phoneDigits(admin.phone) !== ADMIN_PHONE || !text || !ticket || ticket.closed) return db;
+    if (ticket.messages.some((message) => message.id === op.messageId)) return db;
+    return {
+      ...db,
+      support: tickets.map((item) =>
+        item.id === op.ticketId
+          ? {
+              ...item,
+              updatedAt: op.at,
+              messages: [
+                ...item.messages,
+                { id: op.messageId, authorId: op.adminId, fromAdmin: true, text, createdAt: op.at },
+              ],
+            }
+          : item,
+      ),
+    };
+  }
+  if (op.type === "support-close") {
+    const admin = db.users.find((user) => user.id === op.adminId);
+    const tickets = migrateSupport(db.support);
+    const ticket = tickets.find((item) => item.id === op.ticketId);
+    if (!admin || phoneDigits(admin.phone) !== ADMIN_PHONE || !ticket || ticket.closed) return db;
+    return {
+      ...db,
+      support: tickets.map((item) => (item.id === op.ticketId ? { ...item, closed: true } : item)),
+    };
+  }
+  if (op.type === "support-read") {
+    const tickets = migrateSupport(db.support);
+    const ticket = tickets.find((item) => item.userId === op.userId);
+    if (!ticket) return db;
+    if ((ticket.userReadAt ?? 0) >= op.at) return db;
+    return {
+      ...db,
+      support: tickets.map((item) => (item.id === ticket.id ? { ...item, userReadAt: op.at } : item)),
+    };
+  }
+  if (op.type === "support-admin-read") {
+    const admin = db.users.find((user) => user.id === op.adminId);
+    const tickets = migrateSupport(db.support);
+    const ticket = tickets.find((item) => item.id === op.ticketId);
+    if (!admin || phoneDigits(admin.phone) !== ADMIN_PHONE || !ticket) return db;
+    if ((ticket.adminReadAt ?? 0) >= op.at) return db;
+    return {
+      ...db,
+      support: tickets.map((item) => (item.id === ticket.id ? { ...item, adminReadAt: op.at } : item)),
+    };
+  }
+  if (op.type === "reset") {
+    const admin =
+      db.users.find((user) => user.id === op.adminId) ??
+      db.users.find((user) => phoneDigits(user.phone) === ADMIN_PHONE);
+    if (!admin || phoneDigits(admin.phone) !== ADMIN_PHONE) return db;
+    const keeper = db.users.find((user) => phoneDigits(user.phone) === ADMIN_PHONE) ?? admin;
+    return {
+      users: [{ ...keeper, phone: ADMIN_PHONE }],
+      jobs: [],
+      swipes: [],
+      notices: [],
+      reads: [],
+      reviews: [],
+      messages: [],
+      support: [],
+    };
   }
   if (op.type !== "read") return db;
   const have = new Set(db.reads.filter((mark) => mark.userId === op.userId).map((mark) => mark.noticeId));

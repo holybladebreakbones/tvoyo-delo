@@ -8,9 +8,10 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { applyOp, crewOf, GROUP, messageInChannel, readByUser, seedShared, spotsOf, type Op, type Shared } from "./apply";
+import { applyOp, crewOf, GROUP, messageInChannel, migrateSupport, readByUser, seedShared, spotsOf, type Op, type Shared } from "./apply";
+import { isAdmin } from "./admin";
 import { hashPassword, phoneDigits } from "./auth";
-import type { Db, Job, Message, PayUnit, RegisterInput, Review, User } from "./types";
+import type { Db, Job, Message, PayUnit, RegisterInput, Review, SupportNote, User } from "./types";
 
 const KEY = "delo-db-v2";
 const SESSION = "delo-session";
@@ -30,6 +31,7 @@ function readLocal(): { shared: Shared; sessionId: string | null } | null {
     const parsed = JSON.parse(raw) as Db;
     if (!parsed.reviews || !parsed.users[0]?.login) return null;
     if (!parsed.messages) parsed.messages = [];
+    parsed.support = migrateSupport(parsed.support);
     const { sessionId, ...shared } = parsed;
     return { shared, sessionId };
   } catch {
@@ -43,6 +45,13 @@ type Store = {
   login: (identifier: string, password: string) => Promise<string | null>;
   register: (input: RegisterInput) => Promise<string | null>;
   leave: () => void;
+  banUser: (userId: string, banned: boolean) => void;
+  sendSupport: (text: string) => void;
+  replySupport: (ticketId: string, text: string) => void;
+  closeSupport: (ticketId: string) => void;
+  markSupportRead: () => void;
+  markSupportAdminRead: (ticketId: string) => void;
+  resetAll: () => void;
   postJob: (title: string, details: string, scheduledAt: number, amount: number, unit: PayUnit, spots: number) => void;
   seeJob: (jobId: string) => void;
   swipe: (jobId: string, dir: "left" | "right") => void;
@@ -284,12 +293,55 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return null;
       },
       leave: () => setSessionId(null),
+      banUser: (userId, banned) => {
+        if (!me || !isAdmin(me) || userId === me.id) return;
+        void commit({ id: uid(), type: "ban", adminId: me.id, userId, banned });
+      },
+      sendSupport: (text) => {
+        if (!me || isAdmin(me)) return;
+        if ((db.support ?? []).some((ticket) => ticket.userId === me.id && ticket.closed)) return;
+        const clean = text.trim();
+        if (!clean) return;
+        const note: SupportNote = { id: uid(), userId: me.id, text: clean, createdAt: Date.now() };
+        void commit({ id: uid(), type: "support", note });
+      },
+      replySupport: (ticketId, text) => {
+        if (!me || !isAdmin(me)) return;
+        const clean = text.trim();
+        if (!clean) return;
+        void commit({
+          id: uid(),
+          type: "support-reply",
+          adminId: me.id,
+          ticketId,
+          messageId: uid(),
+          text: clean,
+          at: Date.now(),
+        });
+      },
+      closeSupport: (ticketId) => {
+        if (!me || !isAdmin(me)) return;
+        void commit({ id: uid(), type: "support-close", adminId: me.id, ticketId });
+      },
+      markSupportRead: () => {
+        if (!me || isAdmin(me)) return;
+        void commit({ id: uid(), type: "support-read", userId: me.id, at: Date.now() });
+      },
+      markSupportAdminRead: (ticketId) => {
+        if (!me || !isAdmin(me)) return;
+        void commit({ id: uid(), type: "support-admin-read", adminId: me.id, ticketId, at: Date.now() });
+      },
+      resetAll: () => {
+        const admin = db.users.find((user) => isAdmin(user)) ?? (me && isAdmin(me) ? me : null);
+        if (!admin) return;
+        void commit({ id: uid(), type: "reset", adminId: admin.id });
+      },
       seeJob: (jobId) => {
-        if (!me) return;
+        if (!me || me.banned) return;
         void commit({ id: uid(), type: "see", jobId, userId: me.id });
       },
       postJob: (title, details, scheduledAt, amount, unit, spots) => {
-        if (!me || !amount || !unit) return;
+        if (!me || me.banned || !amount || !unit) return;
         const job: Job = {
           id: uid(),
           clientId: me.id,
@@ -318,31 +370,31 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         });
       },
       swipe: (jobId, dir) => {
-        if (!me) return;
+        if (!me || me.banned) return;
         void commit({ id: uid(), type: "swipe", jobId, userId: me.id, name: me.name, dir, noticeId: uid() });
       },
       pickWorker: (jobId, workerId) => {
-        if (!me) return;
+        if (!me || me.banned) return;
         void commit({ id: uid(), type: "pick", jobId, userId: me.id, name: me.name, workerId, noticeId: uid() });
       },
       dropWorker: (jobId, workerId) => {
-        if (!me) return;
+        if (!me || me.banned) return;
         void commit({ id: uid(), type: "unpick", jobId, userId: me.id, name: me.name, workerId, noticeId: uid() });
       },
       startJob: (jobId) => {
-        if (!me) return;
+        if (!me || me.banned) return;
         void commit({ id: uid(), type: "start", jobId, userId: me.id, name: me.name, noticeId: uid() });
       },
       closeJob: (jobId, status) => {
-        if (!me) return;
+        if (!me || me.banned) return;
         void commit({ id: uid(), type: "close", jobId, userId: me.id, name: me.name, status, noticeId: uid() });
       },
       confirmDone: (jobId) => {
-        if (!me) return;
+        if (!me || me.banned) return;
         void commit({ id: uid(), type: "confirm", jobId, userId: me.id, name: me.name, noticeId: uid() });
       },
       sendMessage: (jobId, text, withId) => {
-        if (!me) return;
+        if (!me || me.banned) return;
         const clean = text.trim();
         if (!clean || !withId) return;
         const job = db.jobs.find((item) => item.id === jobId);
@@ -403,7 +455,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         });
       },
       markRead: (jobId, withId) => {
-        if (!me) return;
+        if (!me || me.banned) return;
         const job = db.jobs.find((item) => item.id === jobId);
         if (!job) return;
         const unread = db.messages.some(
@@ -416,11 +468,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         void commit({ id: uid(), type: "receipt", jobId, withId, userId: me.id, at: Date.now() });
       },
       cancelJob: (jobId) => {
-        if (!me) return;
+        if (!me || me.banned) return;
         void commit({ id: uid(), type: "cancel", jobId, userId: me.id, name: me.name, noticeId: uid() });
       },
       addReview: (jobId, targetId, score, text) => {
-        if (!me) return;
+        if (!me || me.banned) return;
         const clean = text.trim();
         if (!clean || score < 1 || score > 5) return;
         const job = db.jobs.find((item) => item.id === jobId);
@@ -438,7 +490,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         void commit({ id: uid(), type: "review", review });
       },
       markSeen: () => {
-        if (!me) return;
+        if (!me || me.banned) return;
         const mine = db.notices.filter((item) => {
           if (item.audience === "user") return item.userId === me.id;
           const job = db.jobs.find((entry) => entry.id === item.jobId);
@@ -452,7 +504,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         void commit({ id: uid(), type: "read", userId: me.id, noticeIds });
       },
       dismissNotice: (noticeId) => {
-        if (!me) return;
+        if (!me || me.banned) return;
         const have = db.reads.some((mark) => mark.userId === me.id && mark.noticeId === noticeId);
         if (have) return;
         void commit({ id: uid(), type: "read", userId: me.id, noticeIds: [noticeId] });

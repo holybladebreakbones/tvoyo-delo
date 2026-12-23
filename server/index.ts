@@ -3,7 +3,7 @@ import { createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeF
 import { dirname, extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createGzip } from "node:zlib";
-import { applyOp, normalizeShared, seedShared, type Op, type Shared } from "../app/src/apply.ts";
+import { applyOp, migrateSupport, normalizeShared, seedShared, type Op, type Shared } from "../app/src/apply.ts";
 
 type State = { rev: number; fresh: boolean; db: Shared; seen: string[] };
 
@@ -25,6 +25,7 @@ function load(): State {
     const parsed = JSON.parse(readFileSync(file, "utf8")) as State;
     if (!parsed.db?.users?.length) throw new Error("empty");
     parsed.db.messages ??= [];
+    parsed.db.support = migrateSupport(parsed.db.support);
     parsed.seen ??= [];
     parsed.fresh = false;
     return parsed;
@@ -37,6 +38,8 @@ const state = load();
 const normalized = normalizeShared(state.db);
 if (normalized !== state.db) {
   state.db = normalized;
+  save();
+} else {
   save();
 }
 

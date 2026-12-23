@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { ADMIN_PHONE, isAdmin } from "./admin";
 import { formatPhone, nationalDigits } from "./auth";
 import { canFinish, crewOf, GROUP, seenByAll, spotsOf, unreadFor } from "./apply";
 import type { Job, PayUnit, User } from "./types";
@@ -80,10 +81,14 @@ export default function App() {
   return (
     <ThemeCtx.Provider value={{ theme, setTheme }}>
     <div className="mx-auto flex min-h-dvh w-full max-w-[430px] flex-col bg-ink text-card">
-      <div className={`flex min-h-0 flex-1 flex-col px-4 pt-[max(16px,env(safe-area-inset-top))] ${me ? (screen === "jobs" ? "pb-96" : "pb-28") : "justify-end pb-[max(24px,env(safe-area-inset-bottom))]"}`}>
-        <div key={!me ? "auth" : screen === "profile" ? profileId : screen} className="soft-in">
+      <div className={`flex min-h-0 flex-1 flex-col px-4 pt-[max(16px,env(safe-area-inset-top))] ${me ? (isAdmin(me) || me.banned ? "pb-10" : screen === "jobs" ? "pb-96" : "pb-28") : "justify-end pb-[max(24px,env(safe-area-inset-bottom))]"}`}>
+        <div key={!me ? "auth" : isAdmin(me) ? "admin" : me.banned ? "banned" : screen === "profile" ? profileId : screen} className="soft-in">
         {!me ? (
           <Auth />
+        ) : isAdmin(me) ? (
+          <AdminCabinet />
+        ) : me.banned ? (
+          <BannedScreen />
         ) : screen === "profile" && profileId ? (
           <ProfileView
             userId={profileId}
@@ -100,7 +105,7 @@ export default function App() {
         )}
         </div>
       </div>
-      {me ? (
+      {me && !isAdmin(me) && !me.banned ? (
         <TopBar
           screen={screen}
           onJobs={() => {
@@ -120,7 +125,7 @@ export default function App() {
           }}
         />
       ) : null}
-      {me && !swipeOpen && !postOpen ? (
+      {me && !isAdmin(me) && !me.banned && !swipeOpen && !postOpen ? (
         <div className="pointer-events-none fixed inset-x-0 bottom-[max(12px,env(safe-area-inset-bottom))] z-10 mx-auto flex w-full max-w-[430px] flex-col items-center gap-4 px-4">
           <TestAccounts />
           {screen === "jobs" ? (
@@ -143,7 +148,7 @@ export default function App() {
           ) : null}
         </div>
       ) : null}
-      {postOpen && me ? (
+      {postOpen && me && !isAdmin(me) && !me.banned ? (
         <PostSheet
           onClose={() => setPostOpen(false)}
           onPosted={() => setToast("Опубликовано!")}
@@ -158,7 +163,7 @@ export default function App() {
           </p>
         </div>
       ) : null}
-      {swipeOpen && me ? (
+      {swipeOpen && me && !isAdmin(me) && !me.banned ? (
         <SwipeSheet onClose={() => setSwipeOpen(false)} onOpenProfile={openProfile} />
       ) : null}
     </div>
@@ -177,7 +182,8 @@ function TopBar({
   onProfile: () => void;
   onSettings: () => void;
 }) {
-  const { fresh, markSeen } = useStore();
+  const { db, me, fresh, markSeen } = useStore();
+  const supportAlert = supportUnread(db, me?.id);
   useEffect(() => {
     if (screen === "jobs" && fresh) markSeen();
   }, [screen, fresh, markSeen]);
@@ -196,6 +202,7 @@ function TopBar({
           {fresh}
         </span>
       ) : null}
+      {id === "settings" && supportAlert ? <SupportAlert /> : null}
     </button>
   );
 
@@ -211,6 +218,7 @@ function TopBar({
 const TEST_KEY = "delo-test-logins";
 const TEST_NAMES = ["Марк", "Соня", "Илья", "Нина", "Глеб", "Ася", "Тимур", "Кира", "Лев", "Майя"];
 const TEST_PASSWORD = "test1234";
+const CREATOR_PASSWORD = "1488";
 
 function readTestLogins() {
   try {
@@ -251,6 +259,15 @@ function TestAccounts() {
           className="pointer-events-auto rounded-xl bg-[#f6c6a0] px-3 py-2 text-sm font-extrabold text-ink disabled:opacity-50"
         >
           Новый аккаунт
+        </button>
+        <button
+          type="button"
+          onClick={() => void login(ADMIN_PHONE, CREATOR_PASSWORD)}
+          className={`pointer-events-auto rounded-xl px-3 py-2 text-sm font-extrabold ${
+            isAdmin(me) ? "bg-moss text-ink" : "bg-white/10"
+          }`}
+        >
+          Создатель
         </button>
       </div>
       {accounts.length ? (
@@ -310,15 +327,373 @@ function Auth() {
       >
         {mode === "in" ? "Войти" : "Создать аккаунт"}
       </button>
-      <p className="mt-3 text-sm text-card/40">Демо: +7 (900) 000-00-01 · lena123</p>
+      <p className="mt-3 text-sm text-card/40">Демо: +7 (900) 000-00-01 · 1234</p>
       <TestAccounts />
     </main>
   );
 }
 
+function SupportChatSheet({
+  ticketId,
+  onClose,
+}: {
+  ticketId?: string | null;
+  onClose: () => void;
+}) {
+  const { db, me, sendSupport, replySupport, closeSupport, markSupportRead } = useStore();
+  const [text, setText] = useState("");
+  const [closeOpen, setCloseOpen] = useState(false);
+  const end = useRef<HTMLDivElement>(null);
+  const markUserRead = useRef(markSupportRead);
+  markUserRead.current = markSupportRead;
+  const admin = isAdmin(me);
+  const ticket = admin
+    ? (db.support ?? []).find((item) => item.id === ticketId) ?? null
+    : (db.support ?? []).find((item) => item.userId === me?.id) ?? null;
+  const other = admin ? db.users.find((user) => user.id === ticket?.userId) : null;
+  const messages = [...(ticket?.messages ?? [])].sort((a, b) => a.createdAt - b.createdAt);
+  const { leaving, close } = useLeave(onClose, 200);
+
+  useEffect(() => {
+    end.current?.scrollIntoView({ block: "end" });
+  }, [messages.length]);
+
+  useEffect(() => {
+    if (!admin) markUserRead.current();
+  }, [admin, messages.length]);
+
+  const locked = !!ticket?.closed;
+  const submit = (value = text) => {
+    if (locked) return;
+    const clean = value.trim();
+    if (!clean) return;
+    if (admin) {
+      if (!ticket) return;
+      replySupport(ticket.id, clean);
+    } else {
+      sendSupport(clean);
+    }
+    setText("");
+  };
+
+  return (
+    <div className={`pop-sheet fixed inset-0 z-30 mx-auto flex w-full max-w-[430px] flex-col bg-ink ${leaving ? "pop-out" : ""}`}>
+      <div className="flex items-center justify-between px-4 pt-[max(16px,env(safe-area-inset-top))]">
+        <div>
+          <p className="font-display text-2xl">{admin ? (other?.name ?? "Чат") : "Поддержка"}</p>
+          <p className="text-sm text-card/50">{admin ? "Поддержка" : "Чат с поддержкой"}</p>
+        </div>
+        <div className="flex gap-2">
+          {admin && ticket && !ticket.closed ? (
+            <button type="button" onClick={() => setCloseOpen(true)} className="rounded-2xl bg-white/10 px-3 py-2 text-sm font-bold">
+              Закрыть обращение
+            </button>
+          ) : null}
+          <button type="button" onClick={close} className="rounded-2xl bg-white/10 px-3 py-2 text-sm font-bold">
+            Закрыть
+          </button>
+        </div>
+      </div>
+      <div className="mt-4 flex-1 space-y-2 overflow-y-auto px-4 pb-4">
+        {messages.length ? (
+          messages.map((message) => {
+            const mine = admin ? message.fromAdmin : !message.fromAdmin;
+            return (
+              <div
+                key={message.id}
+                className={`max-w-[80%] rounded-2xl px-3 py-2 ${mine ? "ml-auto bg-moss text-ink" : "bg-white/10"}`}
+              >
+                <p className="whitespace-pre-wrap break-words">{message.text}</p>
+                <p className={`mt-1 flex items-center justify-end gap-1 text-xs leading-none ${mine ? "text-ink/60" : "text-card/45"}`}>
+                  <time dateTime={new Date(message.createdAt).toISOString()}>{formatClock(message.createdAt)}</time>
+                </p>
+              </div>
+            );
+          })
+        ) : (
+          <p className="text-card/50">Напишите сообщение.</p>
+        )}
+        {locked ? <p className="pt-2 text-center text-sm font-bold text-card/70">Обращение закрыто</p> : null}
+        <div ref={end} />
+      </div>
+      <form
+        className="flex gap-2 px-4 pb-[max(16px,env(safe-area-inset-bottom))]"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (locked) return;
+          const field = event.currentTarget.elements.namedItem("support-text");
+          const value = field instanceof HTMLInputElement ? field.value : text;
+          submit(value);
+        }}
+      >
+        <input
+          name="support-text"
+          value={locked ? "" : text}
+          disabled={locked}
+          onChange={(event) => setText(event.target.value)}
+          placeholder={locked ? "Обращение закрыто" : "Сообщение"}
+          className="min-w-0 flex-1 rounded-2xl bg-white/5 px-4 py-4 outline-none disabled:opacity-50"
+        />
+        <button type="submit" disabled={locked} className="rounded-2xl bg-moss px-4 py-4 font-extrabold text-ink disabled:opacity-40">
+          Ок
+        </button>
+      </form>
+      {closeOpen && ticket ? (
+        <div className="fixed inset-0 z-40 grid place-items-center bg-ink/70 px-6">
+          <div className="w-full max-w-[360px] rounded-3xl bg-card p-5 text-ink">
+            <p className="font-display text-2xl">Закрыть обращение?</p>
+            <div className="mt-4 grid grid-cols-2 gap-2">
+              <button type="button" onClick={() => setCloseOpen(false)} className="rounded-2xl bg-ink/10 py-3 font-bold">
+                Отмена
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  closeSupport(ticket.id);
+                  setCloseOpen(false);
+                }}
+                className="rounded-2xl bg-moss py-3 font-extrabold"
+              >
+                Подтвердить
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function BannedScreen() {
+  const { db, me, leave } = useStore();
+  const [chatOpen, setChatOpen] = useState(true);
+  const unread = supportUnread(db, me?.id);
+  return (
+    <section>
+      <p className="font-display text-sm tracking-wide text-moss">доступ</p>
+      <h1 className="mt-3 font-display text-4xl leading-[0.95]">Блокировка</h1>
+      <p className="mt-6 text-lg">Вы получили блокировку, обратитесь в поддержку.</p>
+      <button
+        type="button"
+        onClick={() => setChatOpen(true)}
+        className="relative mt-6 w-full rounded-2xl bg-moss py-4 font-extrabold text-ink"
+      >
+        Поддержка
+        {unread && !chatOpen ? <SupportAlert /> : null}
+      </button>
+      <button type="button" onClick={leave} className="mt-3 w-full rounded-2xl bg-white/5 py-4 font-bold">
+        Выйти
+      </button>
+      {chatOpen ? <SupportChatSheet onClose={() => setChatOpen(false)} /> : null}
+    </section>
+  );
+}
+
+function AdminCabinet() {
+  const { db, leave, banUser, resetAll } = useStore();
+  const [tab, setTab] = useState<"people" | "support" | "archive">("people");
+  const [query, setQuery] = useState("");
+  const [pendingBan, setPendingBan] = useState<{ id: string; name: string; banned: boolean } | null>(null);
+  const [resetOpen, setResetOpen] = useState(false);
+  const [ticketId, setTicketId] = useState<string | null>(null);
+  const people = db.users.filter((user) => !isAdmin(user));
+  const needle = query.trim().toLowerCase();
+  const digits = needle.replace(/\D/g, "");
+  const users = people.filter((user) => {
+    if (!needle) return true;
+    return (
+      user.name.toLowerCase().includes(needle) ||
+      user.login.toLowerCase().includes(needle) ||
+      (digits.length > 0 && user.phone.includes(digits))
+    );
+  });
+  const tickets = [...(db.support ?? [])].sort((a, b) => b.updatedAt - a.updatedAt);
+  const openTickets = tickets.filter((ticket) => !ticket.closed);
+  const archivedTickets = tickets.filter((ticket) => ticket.closed);
+  const visibleTickets = tab === "archive" ? archivedTickets : openTickets;
+
+  return (
+    <section>
+      <p className="font-display text-sm tracking-wide text-moss">создатель</p>
+      <h1 className="mt-3 font-display text-4xl leading-[0.95]">Кабинет</h1>
+      <div className="mt-6 grid grid-cols-3 gap-2">
+        <button
+          type="button"
+          onClick={() => setTab("people")}
+          className={`rounded-2xl px-2 py-3 text-sm font-extrabold ${tab === "people" ? "bg-moss text-ink" : "bg-white/5"}`}
+        >
+          Люди
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab("support")}
+          className={`rounded-2xl px-2 py-3 text-sm font-extrabold ${tab === "support" ? "bg-moss text-ink" : "bg-white/5"}`}
+        >
+          Поддержка
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab("archive")}
+          className={`rounded-2xl px-2 py-3 text-sm font-extrabold ${tab === "archive" ? "bg-moss text-ink" : "bg-white/5"}`}
+        >
+          Архив
+        </button>
+      </div>
+      {tab === "people" ? (
+        <>
+          <p className="mt-6 text-sm text-card/60">Пользователей</p>
+          <p className="mt-1 font-display text-5xl">{people.length}</p>
+          <label className="mt-6 block">
+            <span className="text-sm text-card/60">Поиск</span>
+            <input
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="Имя или телефон"
+              className="mt-2 w-full rounded-2xl bg-white/5 px-4 py-3 text-card outline-none"
+            />
+          </label>
+          <ul className="mt-4 flex flex-col gap-2">
+            {users.map((user) => (
+              <li key={user.id} className="rounded-2xl bg-white/5 px-4 py-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <p className="font-extrabold">{user.name}</p>
+                    <p className="mt-1 text-sm text-card/60">{formatPhone(user.phone)}</p>
+                    {user.banned ? <p className="mt-1 text-sm text-[#c45c4a]">Заблокирован</p> : null}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPendingBan({ id: user.id, name: user.name, banned: !user.banned })}
+                    className={`rounded-2xl px-3 py-2 text-sm font-extrabold ${
+                      user.banned ? "bg-moss text-ink" : "bg-[#c45c4a] text-card"
+                    }`}
+                  >
+                    {user.banned ? "Разбанить" : "Бан"}
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+          {users.length === 0 ? <p className="mt-4 text-sm text-card/60">Никого не нашли.</p> : null}
+          <button
+            type="button"
+            onClick={() => setResetOpen(true)}
+            className="mt-8 w-full rounded-2xl bg-[#c45c4a] py-4 font-bold text-card"
+          >
+            Сбросить тест
+          </button>
+        </>
+      ) : (
+        <ul className="mt-6 flex flex-col gap-2">
+          {visibleTickets.length === 0 ? (
+            <p className="text-sm text-card/60">{tab === "archive" ? "Архив пуст." : "Чатов пока нет."}</p>
+          ) : null}
+          {visibleTickets.map((ticket) => {
+            const author = db.users.find((user) => user.id === ticket.userId);
+            const last = ticket.messages[ticket.messages.length - 1];
+            return (
+              <li key={ticket.id} className="relative rounded-2xl bg-white/5 px-4 py-3">
+                {!ticket.closed && supportNeedsReply(ticket) ? <SupportAlert /> : null}
+                <p className="font-extrabold text-moss">{author?.name ?? "Пользователь"}</p>
+                <p className="mt-1 text-sm text-card/60">{author ? formatPhone(author.phone) : ""}</p>
+                <p className="mt-2">{last?.text ?? ""}</p>
+                <button
+                  type="button"
+                  onClick={() => setTicketId(ticket.id)}
+                  className="mt-3 w-full rounded-2xl bg-moss py-3 font-extrabold text-ink"
+                >
+                  Перейти в чат
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {ticketId ? <SupportChatSheet ticketId={ticketId} onClose={() => setTicketId(null)} /> : null}
+      <button type="button" onClick={leave} className="mt-8 w-full rounded-2xl bg-white/5 py-4 font-bold">
+        Выйти
+      </button>
+      {pendingBan ? (
+        <div className="fixed inset-0 z-40 grid place-items-center bg-ink/70 px-6">
+          <div className="w-full max-w-[360px] rounded-3xl bg-card p-5 text-ink">
+            <p className="font-display text-2xl">{pendingBan.banned ? "Забанить?" : "Разбанить?"}</p>
+            <p className="mt-2 text-sm">
+              {pendingBan.banned
+                ? `Пользователь «${pendingBan.name}» получит блокировку.`
+                : `Снять блокировку с «${pendingBan.name}»?`}
+            </p>
+            <div className="mt-4 grid grid-cols-2 gap-2">
+              <button type="button" onClick={() => setPendingBan(null)} className="rounded-2xl bg-ink/10 py-3 font-bold">
+                Отмена
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  banUser(pendingBan.id, pendingBan.banned);
+                  setPendingBan(null);
+                }}
+                className="rounded-2xl bg-moss py-3 font-extrabold"
+              >
+                Да
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {resetOpen ? (
+        <div className="fixed inset-0 z-40 grid place-items-center bg-ink/70 px-6">
+          <div className="w-full max-w-[360px] rounded-3xl bg-card p-5 text-ink">
+            <p className="font-display text-2xl">Сбросить всё?</p>
+            <p className="mt-2 text-sm">Удалятся дела, аккаунты, номера и рейтинги. Ваш аккаунт создателя останется.</p>
+            <div className="mt-4 grid grid-cols-2 gap-2">
+              <button type="button" onClick={() => setResetOpen(false)} className="rounded-2xl bg-ink/10 py-3 font-bold">
+                Отмена
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  resetAll();
+                  setResetOpen(false);
+                }}
+                className="rounded-2xl bg-[#c45c4a] py-3 font-extrabold text-card"
+              >
+                Сбросить
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+function supportNeedsReply(ticket: { closed?: boolean; messages: { fromAdmin: boolean; createdAt: number }[] }) {
+  if (ticket.closed) return false;
+  const lastAdminAt = ticket.messages.reduce((latest, message) => (message.fromAdmin ? Math.max(latest, message.createdAt) : latest), 0);
+  return ticket.messages.some((message) => !message.fromAdmin && message.createdAt > lastAdminAt);
+}
+
+function supportUnread(db: { support?: { userId: string; userReadAt?: number; messages: { fromAdmin: boolean; createdAt: number }[] }[] }, userId: string | undefined) {
+  if (!userId) return false;
+  const ticket = (db.support ?? []).find((item) => item.userId === userId);
+  if (!ticket) return false;
+  const readAt = ticket.userReadAt ?? 0;
+  return ticket.messages.some((message) => message.fromAdmin && message.createdAt > readAt);
+}
+
+function SupportAlert() {
+  return (
+    <span className="absolute -right-1 -top-1 grid h-5 min-w-5 place-items-center rounded-full bg-[#c45c4a] px-1 text-xs font-extrabold text-card">
+      !
+    </span>
+  );
+}
+
 function Settings() {
-  const { leave } = useStore();
+  const { db, me, leave } = useStore();
   const { theme, setTheme } = useTheme();
+  const [supportOpen, setSupportOpen] = useState(false);
+  const unread = supportUnread(db, me?.id);
   const choice = (id: Theme, label: string) => (
     <button
       type="button"
@@ -337,9 +712,18 @@ function Settings() {
         {choice("dark", "Тёмная")}
         {choice("light", "Белая")}
       </div>
-      <button type="button" onClick={leave} className="mt-8 w-full rounded-2xl bg-white/5 py-4 font-bold">
+      <button
+        type="button"
+        onClick={() => setSupportOpen(true)}
+        className="relative mt-8 w-full rounded-2xl bg-white/5 py-4 font-bold"
+      >
+        Поддержка
+        {unread ? <SupportAlert /> : null}
+      </button>
+      <button type="button" onClick={leave} className="mt-3 w-full rounded-2xl bg-white/5 py-4 font-bold">
         Выйти
       </button>
+      {supportOpen ? <SupportChatSheet onClose={() => setSupportOpen(false)} /> : null}
     </section>
   );
 }

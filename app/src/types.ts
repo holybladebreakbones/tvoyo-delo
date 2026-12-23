@@ -5,6 +5,7 @@ export type User = {
   phone: string;
   passwordSalt: string;
   passwordHash: string;
+  banned?: boolean;
 };
 
 export type JobStatus = "open" | "taken" | "done" | "failed" | "cancelled";
@@ -78,6 +79,32 @@ export type Review = {
   createdAt: number;
 };
 
+export type SupportNote = {
+  id: string;
+  userId: string;
+  text: string;
+  createdAt: number;
+};
+
+export type SupportMessage = {
+  id: string;
+  authorId: string;
+  fromAdmin: boolean;
+  text: string;
+  createdAt: number;
+};
+
+export type SupportTicket = {
+  id: string;
+  userId: string;
+  closed: boolean;
+  createdAt: number;
+  updatedAt: number;
+  userReadAt?: number;
+  adminReadAt?: number;
+  messages: SupportMessage[];
+};
+
 export type Db = {
   users: User[];
   jobs: Job[];
@@ -86,6 +113,7 @@ export type Db = {
   reads: ReadMark[];
   reviews: Review[];
   messages: Message[];
+  support: SupportTicket[];
   sessionId: string | null;
 };
 
